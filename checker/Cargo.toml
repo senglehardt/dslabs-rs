@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 framework = { workspace = true }
+serde = { workspace = true }
 dashmap = { workspace = true }
 crossbeam = { workspace = true }
 log = { workspace = true }

@@ -1,0 +1,293 @@
+
+running 62 tests
+test harness::tests::test_assert_no_violation_passes ... ok
+test harness::tests::test_assert_no_violation_panics - should panic ... ok
+test harness::tests::test_run_search_dfs_exhausted ... ok
+test harness::tests::test_run_search_exhausted ... ok
+test harness::tests::test_run_search_violation ... ok
+test predicate::tests::always_false_check ... ok
+test predicate::tests::always_true_check ... ok
+test predicate::tests::and_both_false ... ok
+test predicate::tests::and_one_false ... ok
+test predicate::tests::and_both_true ... ok
+test predicate::tests::display_and_debug ... ok
+test predicate::tests::complex_combinator_chain ... ok
+test predicate::tests::clone_preserves_behavior ... ok
+test predicate::tests::generic_over_custom_state ... ok
+test predicate::tests::implies_false_implies_anything ... ok
+test predicate::tests::implies_true_requires_consequent ... ok
+test predicate::tests::implies_logic ... ok
+test predicate::tests::name_propagation ... ok
+test predicate::tests::double_negate ... ok
+test predicate::tests::negate_false_is_true ... ok
+test predicate::tests::negate_true_is_false ... ok
+test predicate::tests::implies_true_and_true ... ok
+test predicate::tests::or_both_false ... ok
+test predicate::tests::or_both_true ... ok
+test predicate::tests::or_one_true ... ok
+test predicate::tests::send_sync ... ok
+test search::tests::test_bfs_catches_invariant_violation ... ok
+test search::tests::test_bfs_at_least_once_semantics ... ok
+test predicate::tests::task_example_negate ... ok
+test search::tests::test_bfs_depth_limit_prevents_expansion ... ok
+test search::tests::test_bfs_exhausts_simple_system ... ok
+test search::tests::test_step_description_variants ... ok
+test search::tests::test_dfs_exhausts_simple_system ... ok
+test search_state::tests::test_search_state_clone ... ok
+test search_state::tests::test_node_box_clone_eq ... ok
+test search::tests::test_dfs_depth_limit ... ok
+test search_state::tests::test_successors_count ... ok
+test search::tests::test_dfs_catches_invariant_violation ... ok
+test search_state::tests::test_search_state_hash_deterministic ... ok
+test search_state::tests::test_messages_not_removed_on_delivery ... ok
+test timer_queue::tests::test_boundary_blocked_when_min_eq_max ... ok
+test timer_queue::tests::test_causal_order_blocks_t2 ... ok
+test timer_queue::tests::test_causal_order_unblocks_after_remove ... ok
+test timer_queue::tests::test_empty_fireable ... ok
+test timer_queue::tests::test_is_fireable ... ok
+test timer_queue::tests::test_boundary_not_blocked_when_min_lt_max ... ok
+test timer_queue::tests::test_remove_decreases_len ... ok
+test timer_queue::tests::test_remove_nonexistent_is_noop ... ok
+test timer_queue::tests::test_iter_returns_all ... ok
+test timer_queue::tests::test_single_timer_always_fireable ... ok
+test timer_queue::tests::test_multiple_timers_no_conflict ... ok
+test timer_queue::tests::test_min_max_time_tracks_minimum ... ok
+test timer_queue::tests::test_three_all_fireable ... ok
+test trace_minimizer::tests::test_minimize_already_minimal ... ok
+test workload::tests::append_workload_sequence ... ok
+test trace_minimizer::tests::test_minimize_empty_trace ... ok
+test trace_minimizer::tests::test_minimize_noop ... ok
+test trace_minimizer::tests::test_minimize_removes_redundant_step ... ok
+test workload::tests::workload_is_hash_clone_eq ... ok
+test workload::tests::kv_put_get_sequence ... ok
+test trace_minimizer::tests::test_minimize_single_step_trace ... ok
+test workload::tests::kv_put_get_wrong_value_marks_failed ... ok
+
+test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 23 tests
+test address::tests::display_impl ... ok
+test address::tests::as_str_returns_inner ... ok
+test address::tests::hash_consistency ... ok
+test address::tests::is_sub_address_of_false_same ... ok
+test address::tests::is_sub_address_of_false_unrelated ... ok
+test address::tests::is_sub_address_of_true ... ok
+test address::tests::nested_sub_address ... ok
+test address::tests::ordering_is_lexicographic ... ok
+test address::tests::prefix_collision_avoidance ... ok
+test address::tests::root_of_deeply_nested ... ok
+test address::tests::root_of_root ... ok
+test address::tests::root_of_sub_address ... ok
+test address::tests::sub_address_construction ... ok
+test out::tests::broadcast_sends_to_all ... ok
+test out::tests::default_is_empty ... ok
+test out::tests::drain_clears_buffer ... ok
+test out::tests::multiple_sends_accumulate ... ok
+test out::tests::multiple_timers_accumulate ... ok
+test out::tests::send_buffers_message ... ok
+test out::tests::send_local_buffers_local ... ok
+test out::tests::serialized_envelope_different_msgs_differ ... ok
+test out::tests::serialized_envelope_hash_eq ... ok
+test out::tests::set_timer_buffers_timer ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 7 tests
+test test_bfs_catches_forced_violation ... ok
+test test_assert_no_violation_with_ref_impl ... ok
+test test_bfs_reference_impl_exhausts ... ok
+test test_skeleton_compiles ... ok
+test test_reference_broken ... ok
+test test_reference_correct ... ok
+test test_ping_application_execute ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 6 tests
+test tests::amo_deduplication ... ok
+test tests::amo_increments_seq_num ... ok
+test tests::kvstore_append_to_existing ... ok
+test tests::kvstore_get_missing_key ... ok
+test tests::kvstore_append_to_new_key ... ok
+test tests::kvstore_put_and_get ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 9 tests
+test test_bfs_catches_forced_violation ... ok
+test test_amo_deduplication ... ok
+test test_kvstore_basic_ops ... ok
+test test_skeleton_compiles ... ok
+test test_broken_server_detected ... ok
+test test_assert_no_violation_with_ref_impl ... ok
+test test_single_client_put_get_search ... ok
+test test_single_client_multi_put_get_search ... ok
+test test_two_clients_different_keys_search ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+
+running 4 tests
+test tests::kvstore_get_missing_key ... ok
+test tests::amo_deduplication ... ok
+test tests::view_default ... ok
+test tests::kvstore_put_and_get ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 11 tests
+test test_bfs_catches_forced_violation ... ok
+test test_skeleton_compiles ... ok
+test test_view_backup_init ... ok
+test test_view_primary_init ... ok
+test test_view_startup ... ok
+test test_view_backup_takeover ... ok
+test test_view_server_get_view ... ok
+test test_assert_no_violation_macro ... ok
+test test_single_client_bfs ... ok
+test test_broken_pb_server_detected ... ok
+test test_two_servers_single_client_bfs ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+
+running 4 tests
+test tests::test_amo_dedup ... ok
+test tests::test_ballot_ordering ... ok
+test tests::test_kv_store_basic ... ok
+test tests::test_paxos_log_slot_status ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 7 tests
+test test_skeleton_compiles ... ok
+test test_broken_server_detected ... ok
+test test_ref_single_server_basic ... ok
+test test_ref_majority_required ... ok
+test test_ref_three_servers_basic ... ok
+test test_ref_logs_consistent ... ok
+test test_ref_majority_sufficient ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.12s
+
+
+running 8 tests
+test tests::test_multi_put_run ... ok
+test tests::test_shard_config_clone_eq ... ok
+test tests::test_key_to_shard_trailing_digits ... ok
+test tests::test_multi_get_run ... ok
+test tests::test_key_to_shard_range ... ok
+test tests::test_swap_run ... ok
+test tests::test_shard_master_result_variants ... ok
+test tests::test_transaction_trait_impls ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 17 tests
+test test_basic_join_leave_shards_balanced ... ok
+test test_initial_config_correct ... ok
+test test_config_numbers_monotonic ... ok
+test test_initial_query_returns_error ... ok
+test test_historical_queries ... ok
+test test_join_duplicate_returns_error ... ok
+test test_join_returns_ok ... ok
+test test_key_to_shard_range ... ok
+test test_key_to_shard_trailing_digits ... ok
+test test_leave_empty_returns_error ... ok
+test test_leave_nonexistent_returns_error ... ok
+test test_move_nonexistent_group_returns_error ... ok
+test test_move_same_group_returns_error ... ok
+test test_skeleton_compiles ... ok
+test test_leave_then_rejoin ... ok
+test test_move_shard ... ok
+test test_three_groups_balanced ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 23 tests
+test client_bridge::tests::client_bridge_drop_deregisters ... ok
+test client_bridge::tests::client_bridge_recv_message ... ok
+test network::tests::clear_disconnects_receivers ... ok
+test client_bridge::tests::client_bridge_send_and_recv ... ok
+test network::tests::clone_shares_state ... ok
+test network::tests::deliver_timer ... ok
+test network::tests::double_register_panics - should panic ... ok
+test network::tests::register_and_send_message ... ok
+test network::tests::send_to_unregistered_is_silent ... ok
+test network::tests::test_drop_rate_drops_some_messages ... ok
+test network::tests::test_drop_rate_zero_delivers_all ... ok
+test network::tests::test_drop_rate_partial ... ok
+test network::tests::test_partition_allows_same_group ... ok
+test network::tests::test_heal_restores_delivery ... ok
+test network::tests::test_partition_blocks_cross_messages ... ok
+test network::tests::two_nodes_bidirectional ... ok
+test network::tests::test_partition_heal_cycle_is_safe ... ok
+test run_state::tests::drop_stops_threads ... ok
+test run_state::tests::echo_node_replies_with_pong ... ok
+test client_bridge::tests::client_bridge_recv_timeout_returns_none ... ok
+test run_state::tests::add_node_and_start_stop ... ok
+test run_state::tests::multiple_nodes_no_panic ... ok
+test run_state::tests::send_message_between_nodes ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+
+running 2 tests
+test checker/src/harness.rs - harness::assert_no_violation (line 40) - compile ... ok
+test checker/src/predicate.rs - predicate::StatePredicate (line 22) ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+
+running 4 tests
+test framework/src/prelude.rs - prelude (line 3) ... ok
+test framework/src/address.rs - address::Address::sub_address (line 23) ... ok
+test framework/src/address.rs - address::Address::is_sub_address_of (line 39) ... ok
+test framework/src/address.rs - address::Address::root (line 55) ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test runner/src/client_bridge.rs - client_bridge::ClientBridge (line 18) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

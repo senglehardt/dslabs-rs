@@ -22,6 +22,7 @@ dependencies = [
  "dashmap",
  "framework",
  "log",
+ "serde",
  "serde_json",
 ]
 
@@ -121,6 +122,8 @@ version = "0.1.0"
 dependencies = [
  "checker",
  "framework",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -129,6 +132,8 @@ version = "0.1.0"
 dependencies = [
  "checker",
  "framework",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -137,6 +142,8 @@ version = "0.1.0"
 dependencies = [
  "checker",
  "framework",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -145,6 +152,8 @@ version = "0.1.0"
 dependencies = [
  "checker",
  "framework",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -153,6 +162,9 @@ version = "0.1.0"
 dependencies = [
  "checker",
  "framework",
+ "lab3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -235,6 +247,8 @@ dependencies = [
  "crossbeam",
  "framework",
  "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

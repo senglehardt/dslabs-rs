@@ -1,0 +1,2 @@
+/home/steve/repos/dslabs-rs/labs/lab4/src/lib.rs:236:        // Sub-node: forward messages to embedded PaxosServer via send_local
+/home/steve/repos/dslabs-rs/labs/lab4/src/lib.rs:237:        out.send_local(self.paxos_server.address.clone(), ());

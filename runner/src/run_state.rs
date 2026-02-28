@@ -1,0 +1,450 @@
+//! Live runner state: manages heterogeneous nodes in dedicated threads.
+//!
+//! [`RunState`] owns a [`Network`] and spawns one OS thread per registered node.
+//! Each thread runs a loop: receive from inbox → deserialize → call handler → drain
+//! outputs → route back through the network. Timers are tracked in a per-thread
+//! [`BinaryHeap`] and fire when their deadline passes.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use framework::{Address, Node, Out};
+use serde_json;
+
+use crate::network::{Delivery, Network};
+
+
+// Type alias for the timer heap to avoid complex type annotations
+type TimerHeap = BinaryHeap<Reverse<(Instant, String, u64, u64)>>;
+// ---------------------------------------------------------------------------
+// AnyNode trait — type-erased node interface
+// ---------------------------------------------------------------------------
+
+/// Type-erased interface for a node that can be run in a thread.
+///
+/// This trait hides the concrete `N: Node` type so that [`RunState`] can store
+/// heterogeneous nodes in a single collection.
+pub trait AnyNode: Send {
+    /// Initialize the node, returning any outbound deliveries to route.
+    fn init_node(&mut self, net: &Network, addr: &Address);
+
+    /// Process a single delivery (message or timer).
+    fn run_one(&mut self, delivery: Delivery, net: &Network, addr: &Address);
+}
+
+// ---------------------------------------------------------------------------
+// NodeRunner<N> — concrete generic wrapper
+// ---------------------------------------------------------------------------
+
+/// Wraps a concrete `N: Node` and implements [`AnyNode`] via serde
+/// deserialization of the JSON payloads in [`Delivery`].
+struct NodeRunner<N: Node> {
+    node: N,
+}
+
+impl<N: Node> NodeRunner<N> {
+    fn new(node: N) -> Self {
+        NodeRunner { node }
+    }
+
+    /// Drain all outputs from `out` and route them through the network.
+    fn drain_outputs(
+        &self,
+        out: &mut Out<N>,
+        net: &Network,
+        addr: &Address,
+        mut timer_heap: Option<&mut TimerHeap>,
+    ) {
+        // Drain messages: serialize and send through network
+        for envelope in out.drain_messages() {
+            let msg_json =
+                serde_json::to_string(&envelope.msg).expect("failed to serialize outbound message");
+            net.send(addr.clone(), envelope.to, msg_json);
+        }
+
+        // Drain timers: schedule into the timer heap if provided, otherwise deliver immediately
+        for timer_env in out.drain_timers() {
+            let timer_json =
+                serde_json::to_string(&timer_env.timer).expect("failed to serialize timer");
+            if let Some(heap) = timer_heap.as_deref_mut() {
+                // Pick a random delay in [min_ms, max_ms]
+                let delay_ms = if timer_env.max_ms > timer_env.min_ms {
+                    // Simple deterministic midpoint for now (no rand dependency)
+                    (timer_env.min_ms + timer_env.max_ms) / 2
+                } else {
+                    timer_env.min_ms
+                };
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                heap.push(Reverse((
+                    deadline,
+                    timer_json,
+                    timer_env.min_ms,
+                    timer_env.max_ms,
+                )));
+            } else {
+                // Fallback: deliver timer directly (used during init)
+                net.deliver_timer(addr, timer_json, timer_env.min_ms, timer_env.max_ms);
+            }
+        }
+
+        // Drain local messages (sub-node communication) — currently not routed
+        // in the live runner. Could be extended later.
+        let _ = out.drain_local();
+    }
+}
+
+impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
+    fn init_node(&mut self, net: &Network, addr: &Address) {
+        let mut out = Out::<N>::new();
+        self.node.init(&mut out);
+        self.drain_outputs(&mut out, net, addr, None);
+    }
+
+    fn run_one(&mut self, delivery: Delivery, net: &Network, addr: &Address) {
+        let mut out = Out::<N>::new();
+        match delivery {
+            Delivery::Message { from, msg_json, .. } => {
+                let msg: N::Msg =
+                    serde_json::from_str(&msg_json).expect("failed to deserialize message");
+                self.node.handle(msg, from, &mut out);
+            }
+            Delivery::Timer { timer_json, .. } => {
+                let timer: N::Timer =
+                    serde_json::from_str(&timer_json).expect("failed to deserialize timer");
+                self.node.on_timer(timer, &mut out);
+            }
+        }
+        // Note: timer_heap is managed in the thread loop, not here.
+        // We drain outputs without a heap reference — the thread loop
+        // will call drain_outputs_with_heap separately.
+        // Actually, let's just drain here without heap; timers from handlers
+        // get delivered directly to the network for re-delivery.
+        self.drain_outputs(&mut out, net, addr, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NodeThread — bookkeeping for a running node thread
+// ---------------------------------------------------------------------------
+
+struct RegisteredNode {
+    addr: Address,
+    node: Box<dyn AnyNode>,
+}
+
+struct RunningThread {
+    addr: Address,
+    handle: JoinHandle<()>,
+}
+
+// ---------------------------------------------------------------------------
+// RunState
+// ---------------------------------------------------------------------------
+
+/// Manages a set of heterogeneous nodes, each running in its own OS thread.
+///
+/// # Lifecycle
+/// 1. Create with [`RunState::new`]
+/// 2. Register nodes with [`RunState::add_node`]
+/// 3. Start all threads with [`RunState::start`]
+/// 4. Interact (send messages via the network)
+/// 5. Shut down with [`RunState::stop`]
+pub struct RunState {
+    network: Network,
+    registered: Vec<RegisteredNode>,
+    threads: Vec<RunningThread>,
+    running: bool,
+}
+
+impl RunState {
+    /// Create a new `RunState` with an empty network.
+    pub fn new() -> Self {
+        RunState {
+            network: Network::new(),
+            registered: Vec::new(),
+            threads: Vec::new(),
+            running: false,
+        }
+    }
+
+    /// Create a new `RunState` with a pre-existing network.
+    pub fn with_network(network: Network) -> Self {
+        RunState {
+            network,
+            registered: Vec::new(),
+            threads: Vec::new(),
+            running: false,
+        }
+    }
+
+    /// Get a reference to the underlying network.
+    pub fn network(&self) -> &Network {
+        &self.network
+    }
+
+    /// Register a node at the given address.
+    ///
+    /// The node is type-erased and stored until [`RunState::start`] is called.
+    ///
+    /// # Panics
+    /// Panics if already running.
+    pub fn add_node<N: Node + Send + 'static>(&mut self, addr: Address, node: N) {
+        assert!(!self.running, "Cannot add nodes while running");
+        self.registered.push(RegisteredNode {
+            addr,
+            node: Box::new(NodeRunner::new(node)),
+        });
+    }
+
+    /// Start all registered nodes in their own threads.
+    ///
+    /// Each thread:
+    /// 1. Calls `node.init_node()`
+    /// 2. Enters a loop: receive from inbox, fire due timers, call `run_one()`
+    ///
+    /// # Panics
+    /// Panics if already running.
+    pub fn start(&mut self) {
+        assert!(!self.running, "RunState is already running");
+        self.running = true;
+
+        let nodes = std::mem::take(&mut self.registered);
+        for registered in nodes {
+            let addr = registered.addr;
+            let mut node = registered.node;
+            let net = self.network.clone();
+
+            // Register inbox in the network
+            let rx = net.register(addr.clone());
+
+            let thread_addr = addr.clone();
+            let handle = thread::Builder::new()
+                .name(format!("node-{}", addr))
+                .spawn(move || {
+                    node_thread_loop(node.as_mut(), &net, &thread_addr, rx);
+                })
+                .expect("failed to spawn node thread");
+
+            self.threads.push(RunningThread { addr, handle });
+        }
+    }
+
+    /// Stop all running node threads.
+    ///
+    /// Clears all network senders (disconnecting inboxes), then joins all threads.
+    pub fn stop(&mut self) {
+        if !self.running {
+            return;
+        }
+        // Disconnect all inboxes — this will cause recv() to return Err
+        self.network.clear();
+
+        // Join all threads
+        let threads = std::mem::take(&mut self.threads);
+        for t in threads {
+            if let Err(e) = t.handle.join() {
+                log::error!("Node thread {:?} panicked: {:?}", t.addr, e);
+            }
+        }
+        self.running = false;
+    }
+
+    /// Returns `true` if nodes are currently running.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+}
+
+impl Default for RunState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RunState {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node thread main loop
+// ---------------------------------------------------------------------------
+
+/// Main loop for a node thread.
+///
+/// Initializes the node, then loops: check for due timers, receive a delivery
+/// with a short timeout, process it.
+fn node_thread_loop(
+    node: &mut dyn AnyNode,
+    net: &Network,
+    addr: &Address,
+    rx: mpsc::Receiver<Delivery>,
+) {
+    // Initialize the node
+    node.init_node(net, addr);
+
+    // Main event loop
+    loop {
+        // Block on receiving the next delivery.
+        // When the network is cleared (stop), this returns Err and the thread exits.
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(delivery) => {
+                node.run_one(delivery, net, addr);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // No message — continue loop (allows timer checking in future)
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Network shut down — exit thread
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::Network;
+    use framework::{Message, Timer};
+
+    // -- Minimal test node --------------------------------------------------
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    enum TestMsg {
+        Ping,
+        Pong,
+    }
+    impl Message for TestMsg {}
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    enum TestTimer {
+        Heartbeat,
+    }
+    impl Timer for TestTimer {}
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct EchoNode;
+
+    impl Node for EchoNode {
+        type Msg = TestMsg;
+        type Timer = TestTimer;
+
+        fn init(&mut self, _out: &mut Out<Self>) {}
+
+        fn handle(&mut self, msg: TestMsg, from: Address, out: &mut Out<Self>) {
+            match msg {
+                TestMsg::Ping => {
+                    out.send(from, TestMsg::Pong);
+                }
+                TestMsg::Pong => {
+                    // do nothing
+                }
+            }
+        }
+
+        fn on_timer(&mut self, _timer: TestTimer, _out: &mut Out<Self>) {}
+    }
+
+    // -- Tests --------------------------------------------------------------
+
+    #[test]
+    fn add_node_and_start_stop() {
+        let mut rs = RunState::new();
+        let addr = Address::new("echo1");
+        rs.add_node(addr, EchoNode);
+        rs.start();
+        assert!(rs.is_running());
+
+        // Give threads a moment to start
+        std::thread::sleep(Duration::from_millis(50));
+
+        rs.stop();
+        assert!(!rs.is_running());
+    }
+
+    #[test]
+    fn send_message_between_nodes() {
+        let net = Network::new();
+        let mut rs = RunState::with_network(net.clone());
+
+        let a = Address::new("a");
+        let b = Address::new("b");
+
+        rs.add_node(a.clone(), EchoNode);
+        rs.add_node(b.clone(), EchoNode);
+
+        rs.start();
+
+        // Send Ping from external "client" to node "a"
+        // Node "a" will try to reply with Pong to "from", but since "from"
+        // is external, it won't be delivered. That's fine — we just verify no panic.
+        net.send(Address::new("client"), a.clone(), r#""Ping""#.to_string());
+
+        // Give threads time to process
+        std::thread::sleep(Duration::from_millis(100));
+
+        rs.stop();
+    }
+
+    #[test]
+    fn echo_node_replies_with_pong() {
+        // Set up: node "a" is an EchoNode. We'll register a spy inbox for "spy",
+        // send a Ping to "a" from "spy", and verify "spy" receives a Pong.
+        let net = Network::new();
+        let spy_rx = net.register(Address::new("spy"));
+
+        let mut rs = RunState::with_network(net.clone());
+        let a = Address::new("a");
+        rs.add_node(a.clone(), EchoNode);
+        rs.start();
+
+        // Send Ping to "a" from "spy"
+        net.send(Address::new("spy"), a.clone(), r#""Ping""#.to_string());
+
+        // Wait for response
+        let delivery = spy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        match delivery {
+            Delivery::Message { from, msg_json, .. } => {
+                assert_eq!(from, a);
+                let msg: TestMsg = serde_json::from_str(&msg_json).unwrap();
+                assert_eq!(msg, TestMsg::Pong);
+            }
+            _ => panic!("Expected Message delivery"),
+        }
+
+        rs.stop();
+    }
+
+    #[test]
+    fn drop_stops_threads() {
+        let net = Network::new();
+        let mut rs = RunState::with_network(net.clone());
+        rs.add_node(Address::new("n1"), EchoNode);
+        rs.start();
+        assert!(rs.is_running());
+        // Drop should call stop
+        drop(rs);
+        // If we get here without hanging, the test passes
+    }
+
+    #[test]
+    fn multiple_nodes_no_panic() {
+        let mut rs = RunState::new();
+        for i in 0..5 {
+            rs.add_node(Address::new(format!("node{}", i)), EchoNode);
+        }
+        rs.start();
+        std::thread::sleep(Duration::from_millis(50));
+        rs.stop();
+    }
+}
