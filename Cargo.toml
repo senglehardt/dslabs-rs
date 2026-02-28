@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "framework",
+    "runner",
+    "checker",
+    "labs/lab0",
+    "labs/lab1",
+    "labs/lab2",
+    "labs/lab3",
+    "labs/lab4",
+]
+resolver = "2"
+
+[workspace.dependencies]
+framework = { path = "framework" }
+runner = { path = "runner" }
+checker = { path = "checker" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dashmap = "6"
+crossbeam = "0.8"
+log = "0.4"

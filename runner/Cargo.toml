@@ -1,0 +1,9 @@
+[package]
+name = "runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+framework = { workspace = true }
+crossbeam = { workspace = true }
+log = { workspace = true }

@@ -1,0 +1,8 @@
+[package]
+name = "lab0"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+framework = { workspace = true }
+checker = { workspace = true }
