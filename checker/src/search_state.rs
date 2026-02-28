@@ -99,7 +99,7 @@ where
         other
             .as_any()
             .downcast_ref::<N>()
-            .map_or(false, |o| self == o)
+            == Some(self)
     }
 
     fn hash_box(&self, hasher: &mut dyn Hasher) {
