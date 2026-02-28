@@ -210,10 +210,10 @@ pub fn bfs(
     while let Some((state, trace)) = frontier.pop_front() {
         // depth = number of steps taken from initial = trace.len() - 1
         // (trace includes the initial state as element 0)
-        if let Some(max) = max_depth {
-            if trace.len() > max {
-                continue;
-            }
+        if let Some(max) = max_depth
+            && trace.len() > max
+        {
+            continue;
         }
 
         for (step, next_state) in state.successors_with_steps() {
@@ -277,10 +277,10 @@ pub fn dfs(
     let mut states_explored: usize = 1;
 
     while let Some((state, trace)) = stack.pop() {
-        if let Some(max) = max_depth {
-            if trace.len() > max {
-                continue;
-            }
+        if let Some(max) = max_depth
+            && trace.len() > max
+        {
+            continue;
         }
 
         for (step, next_state) in state.successors_with_steps() {

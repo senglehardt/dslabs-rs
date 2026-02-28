@@ -96,10 +96,10 @@ impl AMOApplication {
     /// Execute the command with at-most-once deduplication.
     pub fn execute(&mut self, cmd: AMOCommand) -> AMOResult {
         // If already executed (same seq_num for this client), return cached result.
-        if let Some(cached) = self.last_results.get(&cmd.client) {
-            if cached.seq_num >= cmd.seq_num {
-                return cached.clone();
-            }
+        if let Some(cached) = self.last_results.get(&cmd.client)
+            && cached.seq_num >= cmd.seq_num
+        {
+            return cached.clone();
         }
 
         // Execute the underlying command.

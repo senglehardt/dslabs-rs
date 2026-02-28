@@ -53,11 +53,11 @@ impl TimerQueue {
         let mut result = Vec::new();
 
         for timer in &self.timers {
-            if let Some(mmt) = min_max_time {
-                if timer.min_ms >= mmt {
-                    // Blocked by an earlier timer
-                    continue;
-                }
+            if let Some(mmt) = min_max_time
+                && timer.min_ms >= mmt
+            {
+                // Blocked by an earlier timer
+                continue;
             }
             // This timer is fireable
             result.push(timer);
