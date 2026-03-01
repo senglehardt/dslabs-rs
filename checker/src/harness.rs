@@ -18,14 +18,19 @@ pub struct SearchConfig {
     pub max_depth: Option<usize>,
     /// If `true`, use DFS; otherwise use BFS.
     pub use_dfs: bool,
+    /// Prune predicates: when any of these holds on a state, that state's
+    /// successors are not explored (but the state itself is still checked
+    /// against invariants and counted). This lets you bound an otherwise-
+    /// infinite state space — e.g., stop exploring once a workload is done.
+    pub prune: Vec<StatePredicate<SearchState>>,
 }
 
 /// Run a model-checking search with the given configuration.
 pub fn run_search(config: SearchConfig) -> SearchResult {
     if config.use_dfs {
-        dfs(config.initial, &config.invariants, config.max_depth)
+        dfs(config.initial, &config.invariants, &config.prune, config.max_depth)
     } else {
-        bfs(config.initial, &config.invariants, config.max_depth)
+        bfs(config.initial, &config.invariants, &config.prune, config.max_depth)
     }
 }
 
@@ -54,6 +59,46 @@ macro_rules! assert_no_violation {
             } => {
                 let mut msg = format!(
                     "Invariant violated: {}\nTrace ({} steps):\n",
+                    violated_invariant,
+                    trace.len()
+                );
+                for (i, (step, _state)) in trace.iter().enumerate() {
+                    msg.push_str(&format!("  Step {}: {:?}\n", i, step));
+                }
+                panic!("{}", msg);
+            }
+        }
+    };
+}
+
+/// Assert that a [`SearchResult`] is [`SearchResult::Exhausted`].
+///
+/// Panics if the search hit a depth limit (returned `Exhausted` is fine) but
+/// panics with a trace if an invariant was violated. More importantly, use this
+/// after pruning done states to verify the state space is truly finite — a
+/// runaway timer loop (e.g. unconditional `set_timer` with no result guard) will
+/// cause BFS to never exhaust, and this assertion will not be reached (the test
+/// will time out or require `max_depth`).
+///
+/// # Examples
+///
+/// ```no_run
+/// use checker::{assert_space_exhausted, run_search, SearchConfig};
+///
+/// // let result = run_search(config);
+/// // assert_space_exhausted!(result);
+/// ```
+#[macro_export]
+macro_rules! assert_space_exhausted {
+    ($result:expr) => {
+        match $result {
+            $crate::search::SearchResult::Exhausted { .. } => {}
+            $crate::search::SearchResult::InvariantViolation {
+                violated_invariant,
+                trace,
+            } => {
+                let mut msg = format!(
+                    "Expected state space to be exhausted, but found invariant violation: {}\nTrace ({} steps):\n",
                     violated_invariant,
                     trace.len()
                 );
@@ -133,6 +178,7 @@ mod tests {
             invariants: vec![],
             max_depth: None,
             use_dfs: false,
+            prune: vec![],
         };
         let result = run_search(config);
         match result {
@@ -155,6 +201,7 @@ mod tests {
             invariants: vec![network_empty],
             max_depth: None,
             use_dfs: false,
+            prune: vec![],
         };
         let result = run_search(config);
         match result {
@@ -179,6 +226,7 @@ mod tests {
             invariants: vec![],
             max_depth: None,
             use_dfs: true,
+            prune: vec![],
         };
         let result = run_search(config);
         match result {
@@ -199,6 +247,7 @@ mod tests {
             invariants: vec![],
             max_depth: None,
             use_dfs: false,
+            prune: vec![],
         };
         let result = run_search(config);
         // Should not panic
@@ -216,6 +265,7 @@ mod tests {
             invariants: vec![network_empty],
             max_depth: None,
             use_dfs: false,
+            prune: vec![],
         };
         let result = run_search(config);
         assert_no_violation!(result);

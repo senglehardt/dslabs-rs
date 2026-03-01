@@ -183,6 +183,7 @@ fn hash_state(state: &SearchState) -> u64 {
 pub fn bfs(
     initial: SearchState,
     invariants: &[StatePredicate<SearchState>],
+    prune: &[StatePredicate<SearchState>],
     max_depth: Option<usize>,
 ) -> SearchResult {
     let mut visited: HashSet<u64> = HashSet::new();
@@ -213,6 +214,11 @@ pub fn bfs(
         if let Some(max) = max_depth
             && trace.len() > max
         {
+            continue;
+        }
+
+        // Prune: do not expand successors of pruned states.
+        if prune.iter().any(|p| p.check(&state)) {
             continue;
         }
 
@@ -253,6 +259,7 @@ pub fn bfs(
 pub fn dfs(
     initial: SearchState,
     invariants: &[StatePredicate<SearchState>],
+    prune: &[StatePredicate<SearchState>],
     max_depth: Option<usize>,
 ) -> SearchResult {
     let mut visited: HashSet<u64> = HashSet::new();
@@ -280,6 +287,11 @@ pub fn dfs(
         if let Some(max) = max_depth
             && trace.len() > max
         {
+            continue;
+        }
+
+        // Prune: do not expand successors of pruned states.
+        if prune.iter().any(|p| p.check(&state)) {
             continue;
         }
 
@@ -376,7 +388,7 @@ mod tests {
     fn test_bfs_exhausts_simple_system() {
         // An inert node does nothing; BFS should exhaust with 1 state explored.
         let initial = SearchState::new(vec![(Address::new("n1"), NodeBox::new(InertNode))]);
-        let result = bfs(initial, &[], None);
+        let result = bfs(initial, &[], &[], None);
         match result {
             SearchResult::Exhausted { states_explored } => {
                 assert_eq!(states_explored, 1);
@@ -395,7 +407,7 @@ mod tests {
         let network_empty =
             StatePredicate::new("network is empty", |s: &SearchState| s.network.is_empty());
 
-        let result = bfs(initial, &[network_empty], None);
+        let result = bfs(initial, &[network_empty], &[], None);
         match result {
             SearchResult::InvariantViolation {
                 violated_invariant,
@@ -437,7 +449,7 @@ mod tests {
         // DFS with max_depth=0 explores only the initial state.
         let initial = SearchState::new(vec![(Address::new("n1"), NodeBox::new(InertNode))]);
 
-        let result = dfs(initial, &[], Some(0));
+        let result = dfs(initial, &[], &[], Some(0));
         match result {
             SearchResult::Exhausted { states_explored } => {
                 assert_eq!(states_explored, 1);
@@ -451,7 +463,7 @@ mod tests {
     #[test]
     fn test_dfs_exhausts_simple_system() {
         let initial = SearchState::new(vec![(Address::new("n1"), NodeBox::new(InertNode))]);
-        let result = dfs(initial, &[], None);
+        let result = dfs(initial, &[], &[], None);
         match result {
             SearchResult::Exhausted { states_explored } => {
                 assert_eq!(states_explored, 1);
@@ -469,7 +481,7 @@ mod tests {
         let network_empty =
             StatePredicate::new("network is empty", |s: &SearchState| s.network.is_empty());
 
-        let result = dfs(initial, &[network_empty], None);
+        let result = dfs(initial, &[network_empty], &[], None);
         match result {
             SearchResult::InvariantViolation {
                 violated_invariant, ..
@@ -489,7 +501,7 @@ mod tests {
         let initial = SearchState::new(vec![(Address::new("bad"), NodeBox::new(BadNode))]);
 
         // No invariants — just check depth limiting works
-        let result = bfs(initial, &[], Some(0));
+        let result = bfs(initial, &[], &[], Some(0));
         match result {
             SearchResult::Exhausted { states_explored } => {
                 // Only the initial state is "explored" (counted), successors are not expanded

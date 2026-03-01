@@ -97,10 +97,13 @@ impl Node for PingServer {
         // No initialization necessary
     }
 
-    fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
         match msg {
-            Msg::PingRequest(_req) => {
-                todo!()
+            Msg::PingRequest(req) => {
+                //todo!()
+                let ping: Ping = req.ping;
+                let pong: Pong = self.app.execute(ping);
+                out.send(from, Msg::PongReply(PongReply { pong: pong }))
             }
             Msg::PongReply(_) => {
                 // Server does not receive PongReply
@@ -146,8 +149,9 @@ impl Node for PingClient {
 
     fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
         match msg {
-            Msg::PongReply(_reply) => {
-                todo!()
+            Msg::PongReply(reply) => {
+                //todo!()
+                self.result = Some(reply.pong);
             }
             Msg::PingRequest(_) => {
                 // Client does not receive PingRequest
@@ -155,10 +159,13 @@ impl Node for PingClient {
         }
     }
 
-    fn on_timer(&mut self, timer: TimerMsg, _out: &mut Out<Self>) {
+    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
         match timer {
-            TimerMsg::PingTimer(_pt) => {
-                todo!()
+            TimerMsg::PingTimer(pt) => {
+                if self.pending_ping.as_ref() == Some(&pt.ping) && self.result.is_none() {
+                    out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: pt.ping.clone() }));
+                    out.set_timer(TimerMsg::PingTimer(pt), PING_RETRY_MS, PING_RETRY_MS);
+                }
             }
         }
     }
@@ -169,7 +176,11 @@ impl Client for PingClient {
     type Result = Pong;
 
     fn send_command(&mut self, cmd: Ping, out: &mut Out<Self>) {
-        todo!()
+        //todo!()
+        //store the ping, send PingRequest, set a retry timer
+        self.pending_ping = Some(cmd.clone());
+        out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: cmd.clone() }));
+        out.set_timer(TimerMsg::PingTimer(PingTimer { ping: cmd }), PING_RETRY_MS, PING_RETRY_MS);
     }
 
     fn has_result(&self) -> bool {
@@ -180,3 +191,12 @@ impl Client for PingClient {
         self.result.clone()
     }
 }
+
+
+/*
+PingClient::send_command()  — store the ping, send PingRequest, set a retry timer
+PingClient::handle()        — on PongReply, store the result
+PingClient::on_timer()      — if no reply yet, resend PingRequest and reset timer
+PingServer::handle()        — on PingRequest, reply with PongReply
+
+*/
