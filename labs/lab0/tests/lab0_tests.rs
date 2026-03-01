@@ -18,8 +18,8 @@ use checker::search_state::{NodeBox, SearchState};
 use checker::{assert_no_violation, run_search, SearchConfig};
 use framework::{Address, Application, Client, Node, Out};
 use lab0::{
-    Msg, Ping, PingApplication, PingClient, PingRequest, PingServer, PingTimer, Pong,
-    TimerMsg, PING_RETRY_MS,
+    Msg, Ping, PingApplication, PingClient, PingRequest, PingServer, Pong,
+    TimerMsg,
 };
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
@@ -100,12 +100,17 @@ fn issue_ping(inner: &mut PingClient, ping: Ping, out: &mut Out<SearchPingClient
 /// On init, issues the first ping. When a result is received, verifies it
 /// matches the expected Pong and advances to the next command.
 /// Sets `done = true` when all pings are complete.
+///
+/// `timer_armed_after_done` records whether the student's `on_timer` armed a
+/// new timer after `done = true`. The Phase 2 invariant checks this flag.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SearchPingClient {
     inner: PingClient,
     remaining: Vec<Ping>,
     expected: Vec<Pong>,
     pub done: bool,
+    /// Set to `true` if the student's `on_timer` arms a new timer after `done`.
+    pub timer_armed_after_done: bool,
 }
 
 impl SearchPingClient {
@@ -116,6 +121,7 @@ impl SearchPingClient {
             remaining: pings,
             expected,
             done: false,
+            timer_armed_after_done: false,
         }
     }
 }
@@ -162,8 +168,18 @@ impl Node for SearchPingClient {
     }
 
     fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        let was_done = self.done;
         let mut inner_out = Out::<PingClient>::new();
         self.inner.on_timer(timer, &mut inner_out);
+        // If already done when this timer fired, check whether the student
+        // re-armed a new timer. A correct on_timer guards on pending_ping/result
+        // and produces no timer output once done. A buggy unconditional set_timer
+        // would re-arm here — record that in the flag for the Phase 2 invariant.
+        // Drain any timers to keep BFS finite regardless.
+        let new_timers = inner_out.drain_timers();
+        if was_done && !new_timers.is_empty() {
+            self.timer_armed_after_done = true;
+        }
         forward_out_ping(&mut inner_out, out);
     }
 }
@@ -285,47 +301,71 @@ fn test03_messages_dropped() {
 
 /// test04: BFS over student PingServer + SearchPingClient.
 ///
-/// Phase 1: Check that the client can finish all 5 pings (liveness goal).
-/// Phase 2: Exhaustive check with RESULTS_OK invariant — every received Pong
-///          must equal the corresponding Ping payload.
+/// Phase 1 (safety): BFS with depth limit. Checks RESULTS_OK holds at every
+///   reachable state up to depth 60 — every Pong received must match the Ping sent.
+///
+/// Phase 2 (timer cleanup): BFS checks that once the client is done (all pings
+///   completed), it has no timer remaining in the queue. A correct `on_timer`
+///   guards on `result.is_none()` and stops re-arming after receiving a Pong.
+///   A buggy unconditional `set_timer` leaves a timer in the queue after done,
+///   which this invariant catches directly.
 #[test]
 #[ignore = "requires student implementation"]
 fn test04_ping_search() {
     let pings: Vec<Ping> = (1..=5).map(|i| Ping(format!("ping-{}", i))).collect();
-    let initial = make_search_state(pings.clone());
 
-    // Phase 1: liveness — no invariant, just check search terminates without panic.
-    let result = run_search(SearchConfig {
-        initial: initial.clone(),
-        invariants: vec![],
-        max_depth: Some(60),
-        use_dfs: false,
-    });
-    assert_no_violation!(result);
-
-    // Phase 2: RESULTS_OK — every received Pong must match the Ping that was sent.
+    // ---- Phase 1: RESULTS_OK safety check (bounded) -------------------------
     let expected_pongs: Vec<Pong> = pings.iter().map(|p| Pong(p.0.clone())).collect();
-    let results_ok = checker::StatePredicate::new(
-        "pong matches ping",
-        move |s: &checker::search_state::SearchState| {
-            for node in s.nodes.values() {
-                if let Some(c) = node.as_any().downcast_ref::<SearchPingClient>() {
-                    if let Some(ref got) = c.inner.result {
-                        if !expected_pongs.contains(got) {
-                            return false;
+    let results_ok = {
+        let ep = expected_pongs.clone();
+        checker::StatePredicate::new(
+            "pong matches ping",
+            move |s: &checker::search_state::SearchState| {
+                for node in s.nodes.values() {
+                    if let Some(c) = node.as_any().downcast_ref::<SearchPingClient>() {
+                        if let Some(ref got) = c.inner.result {
+                            if !ep.contains(got) {
+                                return false;
+                            }
                         }
                     }
                 }
-            }
-            true
-        },
-    );
-    let initial2 = make_search_state(pings);
-    let result2 = run_search(SearchConfig {
-        initial: initial2,
+                true
+            },
+        )
+    };
+    let result = run_search(SearchConfig {
+        initial: make_search_state(pings.clone()),
         invariants: vec![results_ok],
         max_depth: Some(60),
         use_dfs: false,
+        prune: vec![],
+    });
+    assert_no_violation!(result);
+
+    // ---- Phase 2: timer-cleanup check (bounded) -----------------------------
+    //
+    // SearchPingClient.on_timer records `timer_armed_after_done = true` if the
+    // student's handler re-arms a timer after the workload is complete.
+    // A correct on_timer guards on pending_ping/result and produces no new timer
+    // once done. A buggy unconditional `set_timer` fires every time the timer
+    // triggers, setting this flag — caught by the invariant below.
+    let no_timer_armed_after_done = checker::StatePredicate::new(
+        "no timer armed after client done",
+        |s: &checker::search_state::SearchState| {
+            s.nodes.values().all(|node| {
+                node.as_any()
+                    .downcast_ref::<SearchPingClient>()
+                    .map_or(true, |c| !c.timer_armed_after_done)
+            })
+        },
+    );
+    let result2 = run_search(SearchConfig {
+        initial: make_search_state(pings),
+        invariants: vec![no_timer_armed_after_done],
+        max_depth: Some(60),
+        use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result2);
 }

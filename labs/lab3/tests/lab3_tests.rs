@@ -1171,6 +1171,7 @@ fn test20_basic_search() {
         invariants: vec![logs_consistent(), markers_valid()],
         max_depth: Some(12),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1211,6 +1212,7 @@ fn test21_no_progress_in_minority_search() {
         invariants: vec![none_decided()],
         max_depth: Some(14),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1227,6 +1229,7 @@ fn test22_two_clients_search() {
         invariants: vec![logs_consistent(), markers_valid()],
         max_depth: Some(14),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1246,6 +1249,7 @@ fn test23_quorum_checking_search() {
         invariants: vec![logs_consistent()],
         max_depth: Some(10),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1262,6 +1266,7 @@ fn test24_logs_with_holes_search() {
         invariants: vec![logs_consistent(), markers_valid()],
         max_depth: Some(12),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1278,6 +1283,7 @@ fn test25_three_server_random_search() {
         invariants: vec![logs_consistent()],
         max_depth: Some(1000),
         use_dfs: true,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1294,6 +1300,7 @@ fn test26_five_server_random_search() {
         invariants: vec![logs_consistent()],
         max_depth: Some(1000),
         use_dfs: true,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1357,6 +1364,7 @@ fn test27_singleton_paxos() {
         invariants: vec![logs_consistent()],
         max_depth: Some(500),
         use_dfs: true,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }

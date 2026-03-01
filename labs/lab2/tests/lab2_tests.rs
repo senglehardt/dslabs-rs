@@ -1303,6 +1303,7 @@ fn test21_single_client_bfs() {
         invariants: vec![],
         max_depth: Some(30),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1319,6 +1320,7 @@ fn test22_two_servers_single_client_bfs() {
         invariants: vec![],
         max_depth: Some(20),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1389,6 +1391,7 @@ fn test23_multi_client_writes_visible_bfs() {
         invariants: vec![no_double_append],
         max_depth: Some(25),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1867,6 +1870,7 @@ fn test19_multiple_failures_search() {
         invariants: vec![],
         max_depth: Some(40),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -1908,6 +1912,7 @@ fn test20_random_search() {
         invariants: vec![],
         max_depth: Some(1000),
         use_dfs: true,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }

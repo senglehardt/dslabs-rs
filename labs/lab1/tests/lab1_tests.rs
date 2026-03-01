@@ -612,6 +612,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -639,6 +640,7 @@ fn test11_single_client_append_append_get_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -662,6 +664,7 @@ fn test12_two_clients_different_keys_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -692,6 +695,7 @@ fn test13_two_clients_same_key_appends_search() {
         invariants: vec![results_ok()],
         max_depth: Some(60),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -719,6 +723,7 @@ fn test14_multi_command_bfs() {
         invariants: vec![results_ok()],
         max_depth: Some(40),
         use_dfs: false,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -746,6 +751,7 @@ fn test15_multi_command_dfs() {
         invariants: vec![results_ok()],
         max_depth: Some(100),
         use_dfs: true,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
@@ -773,6 +779,7 @@ fn test16_two_client_dfs() {
         invariants: vec![results_ok()],
         max_depth: Some(100),
         use_dfs: true,
+        prune: vec![],
     });
     assert_no_violation!(result);
 }
