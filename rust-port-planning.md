@@ -61,8 +61,8 @@ www/              — Jekyll website
 | **Total** | | **1,411** | **~1,810** | **5,509** |
 
 ### Cross-Lab Shared Code (built once, reused)
-- `KVStore` — defined in lab1, used in labs 1–4
-- `AMOApplication` + `AMOCommand` + `AMOResult` — defined in lab1, used in labs 1–4
+- `KVStore` — **student stub in lab1** (Part 1); used in labs 1–4
+- `AMOApplication` + `AMOCommand` + `AMOResult` — **student stub in lab1** (`execute` and `already_executed` are `todo!()`; Part 3); used in labs 1–4
 - `PaxosServer` — defined in lab3, embedded as sub-node in lab4
 
 ---
@@ -334,3 +334,57 @@ A: See the session summary at the top of this file and the full Q&A above. Decis
 
 **Q: I would like to write the Q&A to the md file.**
 A: Done — appended this Q&A section to `rust-port-planning.md`.
+
+---
+
+## Lab 1 Test Suite Status (as of March 2026)
+
+### Summary
+
+The Rust test suite for Lab 1 (`labs/lab1/tests/lab1_tests.rs`) is complete.
+All tests from the Java `ClientServerPart1Test`, `ClientServerPart2Test`, and `KVStoreTest`
+suites have been ported or accounted for.
+
+### Test Inventory
+
+| Test | Java Origin | Status |
+|---|---|---|
+| `test_skeleton_compiles` | (Rust-only) | ✅ Always runs |
+| `test01_no_reply_without_server` | Part1 test01 | ✅ Always runs |
+| `test_kvstore_basic_ops` | `KVStoreTest` | 🔒 Student |
+| `test_amo_deduplication` | `KVStoreTest` | 🔒 Student |
+| `test02_single_client_single_server` | Part1 test02 | 🔒 Student |
+| `test03_multi_client_different_keys` | Part1 test03 | 🔒 Student |
+| `test04_multi_client_same_key_appends` | Part1 test04 | 🔒 Student |
+| `test05_single_client_unreliable_network` | Part1 test05 | 🔒 Student |
+| `test05_garbage_collection` | Part1 test05 (GC) | 🔒 Student |
+| `test06_unreliable_single_client` | Part1 test06 | 🔒 Student |
+| `test07_single_client_appends_unreliable` | Part1 test07 | 🔒 Student |
+| `test08_multi_client_different_key_unreliable` | Part1 test08 | 🔒 Student |
+| `test09_multi_client_same_key_unreliable` | Part1 test09 | 🔒 Student |
+| `test10_single_client_put_append_get_search` | Part2 test07 | 🔒 Student |
+| `test11_single_client_append_append_get_search` | Part2 test08 | 🔒 Student |
+| `test12_two_clients_different_keys_search` | Part2 test09 | 🔒 Student |
+| `test13_two_clients_same_key_appends_search` | Part2 test10 | 🔒 Student |
+| `test14_multi_command_bfs` | Part2 test11 | 🔒 Student |
+| `test15_multi_command_dfs` | Part2 test12 | 🔒 Student |
+| `test16_two_client_dfs` | Part2 test13 | 🔒 Student |
+| `test17_long_running_workload` | Part2 test14 | 🔒 Student |
+| `test18_random_search_infinite_workloads` | Part2 test15 | 🔒 Student |
+
+🔒 = `#[ignore = "requires student implementation"]`
+
+### Key Design Decisions
+
+- **`KvResult::Ok`** is returned for Append (not `Value(newString)` like Java).
+- **`KvResult::Value(None)`** is returned for missing-key Get (not `KeyNotFound` like Java).
+- **Liveness** is checked by inverting the goal as an invariant (`clients_not_yet_done()`).
+  BFS finding a "violation" of that invariant confirms the goal was reached.
+  This is the pattern used in tests 10–13.
+- **`appends_linearizable` predicate** is defined but currently delegates to `results_ok`.
+  Full prefix-ordering would require `SearchClient` to store per-step result history.
+  Documented in the predicate comment as a future enhancement.
+- **test10 Phase 3** ("no progress without network") from Java test07 is not implemented.
+  The Rust `SearchConfig` has no network-disable feature. Documented in the test comment.
+- **Round counts** are intentionally reduced vs Java (e.g., 5 vs 100 for test03)
+  for test execution speed.
