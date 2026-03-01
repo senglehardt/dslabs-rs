@@ -218,6 +218,7 @@ The `ClientWorker` module itself documents this in its header comments (lines 8�
 // Condvar until has_result() is true before calling get_result().
 ```
 */
+
 /*
 PingClient::send_command()  — store the ping, send PingRequest, set a retry timer
 PingClient::handle()        — on PongReply, store the result
