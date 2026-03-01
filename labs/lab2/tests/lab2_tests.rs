@@ -1130,11 +1130,14 @@ struct SearchPBClient {
     inner: PBClient,
     /// Commands yet to issue.
     remaining: Vec<KvCommand>,
-    /// Expected results.
+    /// Expected results (parallel to original command list).
     expected: Vec<KvResult>,
     /// Results we've received so far.
     received: Vec<KvResult>,
     pub done: bool,
+    /// Set to `true` if any received result didn't match the expected value.
+    /// Using a flag instead of `assert_eq!` keeps BFS non-panicking.
+    pub result_was_wrong: bool,
 }
 
 impl SearchPBClient {
@@ -1147,6 +1150,7 @@ impl SearchPBClient {
             expected,
             received: Vec::new(),
             done: false,
+            result_was_wrong: false,
         }
     }
 
@@ -1223,11 +1227,11 @@ impl framework::Node for SearchPBClient {
                 // Check correctness lazily.
                 let idx = self.received.len() - 1;
                 if idx < self.expected.len() {
-                    assert_eq!(
-                        self.received[idx], self.expected[idx],
-                        "BFS client result[{}]: got {:?}, want {:?}",
-                        idx, self.received[idx], self.expected[idx]
-                    );
+                    // Non-panicking check: set flag so BFS can detect the violation
+                    // via the results_ok() invariant instead of crashing the search.
+                    if self.received[idx] != self.expected[idx] {
+                        self.result_was_wrong = true;
+                    }
                 }
                 // Issue next command.
                 self.issue_next(out);
@@ -1247,6 +1251,65 @@ impl framework::Node for SearchPBClient {
         // Re-emit pending if still waiting.
         self.emit_pending(out);
     }
+}
+
+/// Invariant: every received result must match the expected value for that
+/// command position. The check is recorded eagerly in `handle()` via
+/// `result_was_wrong` so the flag persists across BFS states.
+fn results_ok() -> StatePredicate<SearchState> {
+    StatePredicate::new("results ok", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchPBClient>()
+                .map_or(true, |c| !c.result_was_wrong)
+        })
+    })
+}
+
+/// Goal predicate: all SearchPBClients have finished their command sequence.
+/// Used as an inverted invariant ("clients not yet done") to check liveness —
+/// if BFS finds a violation, a done state was reached.
+fn clients_not_yet_done() -> StatePredicate<SearchState> {
+    StatePredicate::new("clients not yet done", |s: &SearchState| {
+        !s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchPBClient>()
+                .map_or(true, |c| c.done)
+        })
+    })
+}
+
+/// Check that the goal IS reachable: run BFS with `clients_not_yet_done` as the
+/// only invariant. BFS finds a violation the moment all clients finish.
+/// Panics if the state space is exhausted without finding a done state.
+macro_rules! assert_goal_found {
+    ($result:expr) => {
+        match $result {
+            checker::search::SearchResult::InvariantViolation {
+                ref violated_invariant,
+                ..
+            } if violated_invariant == "clients not yet done" => {
+                // Goal found — clients reached done state. \u2713
+            }
+            checker::search::SearchResult::Exhausted { .. } => {
+                panic!("Liveness check failed: state space exhausted but no client ever finished.");
+            }
+            checker::search::SearchResult::InvariantViolation {
+                violated_invariant,
+                trace,
+            } => {
+                let mut msg = format!(
+                    "Unexpected invariant violation: {}\nTrace ({} steps):\n",
+                    violated_invariant,
+                    trace.len()
+                );
+                for (i, (step, _state)) in trace.iter().enumerate() {
+                    msg.push_str(&format!("  Step {}: {:?}\n", i, step));
+                }
+                panic!("{}", msg);
+            }
+        }
+    };
 }
 
 /// Build a SearchState with student ViewServer + student PBServers + SearchPBClients.
@@ -1300,7 +1363,7 @@ fn test21_single_client_bfs() {
     let initial = make_student_search_state(1, 1);
     let result = run_search(SearchConfig {
         initial,
-        invariants: vec![],
+        invariants: vec![results_ok()],
         max_depth: Some(30),
         use_dfs: false,
         prune: vec![],
@@ -1317,7 +1380,7 @@ fn test22_two_servers_single_client_bfs() {
     let initial = make_student_search_state(2, 1);
     let result = run_search(SearchConfig {
         initial,
-        invariants: vec![],
+        invariants: vec![results_ok()],
         max_depth: Some(20),
         use_dfs: false,
         prune: vec![],
@@ -1378,17 +1441,9 @@ fn test23_multi_client_writes_visible_bfs() {
 
     let initial = SearchState::new(nodes);
 
-    // Invariant: neither "xx" nor "yy" can appear — appends must interleave.
-    // (This is a simplified linearizability check.)
-    let no_double_append = StatePredicate::new("no duplicate appends", |_s: &SearchState| {
-        // The actual ordering check is done via the client assertions in handle().
-        // Here we just ensure the search doesn't panic.
-        true
-    });
-
     let result = run_search(SearchConfig {
         initial,
-        invariants: vec![no_double_append],
+        invariants: vec![results_ok()],
         max_depth: Some(25),
         use_dfs: false,
         prune: vec![],
@@ -1867,7 +1922,7 @@ fn test19_multiple_failures_search() {
     let initial = SearchState::new(nodes);
     let result = run_search(SearchConfig {
         initial,
-        invariants: vec![],
+        invariants: vec![results_ok()],
         max_depth: Some(40),
         use_dfs: false,
         prune: vec![],
@@ -1909,7 +1964,7 @@ fn test20_random_search() {
     let initial = SearchState::new(nodes);
     let result = run_search(SearchConfig {
         initial,
-        invariants: vec![],
+        invariants: vec![results_ok()],
         max_depth: Some(1000),
         use_dfs: true,
         prune: vec![],

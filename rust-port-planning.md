@@ -388,3 +388,127 @@ suites have been ported or accounted for.
   The Rust `SearchConfig` has no network-disable feature. Documented in the test comment.
 - **Round counts** are intentionally reduced vs Java (e.g., 5 vs 100 for test03)
   for test execution speed.
+
+---
+
+## Labs 2–4 Test Suite Work Plan
+
+### Overview
+
+Labs 2, 3, and 4 each have a test file with varying degrees of completeness.
+The goal is to bring them to parity with the Java DSLabs test suite,
+following the same patterns established in Lab 1.
+
+**Pattern reference (Lab 1):**
+- `SearchClient` wrapper: holds `result_was_wrong: bool`, sets flag in `handle()` instead of panicking
+- `results_ok()` predicate: downcasts each node to `SearchClient`, checks `!result_was_wrong`
+- `clients_not_yet_done()` predicate: inverted liveness goal
+- `assert_goal_found!` macro: BFS "violation" of `clients_not_yet_done` = goal reached
+- `appends_linearizable(key)` predicate: currently delegates to `results_ok` (full prefix check is future work)
+
+---
+
+### Lab 2 Gap Analysis
+
+**File:** `labs/lab2/tests/lab2_tests.rs`
+
+| Test | Gap | Fix |
+|------|-----|-----|
+| `test21_single_client_bfs` | `invariants: vec![]` | Add `results_ok()` |
+| `test22_two_servers_single_client_bfs` | `invariants: vec![]` | Add `results_ok()` |
+| `test23_multi_client_writes_visible_bfs` | Stub always-true invariant | Replace with `results_ok()` |
+| `test19_multiple_failures_search` | `invariants: vec![]` | Add `results_ok()` |
+| `test20_random_search` | `invariants: vec![]` | Add `results_ok()` |
+
+**Root cause:** `SearchPBClient::handle()` uses `assert_eq!()` instead of setting a flag.
+During BFS, a panic in a state transition poisons the entire search rather than
+flagging the state as a violation. Must change to non-panicking style.
+
+**Changes needed in `SearchPBClient`:**
+1. Add `pub result_was_wrong: bool` field
+2. Change `handle()`: replace `assert_eq!(self.received[idx], self.expected[idx], ...)` with
+   `if self.received[idx] != self.expected[idx] { self.result_was_wrong = true; }`
+3. Add `results_ok()` predicate (downcasts to `SearchPBClient`, checks `!result_was_wrong`)
+4. Add `assert_goal_found!` macro (copy from Lab 1)
+5. Add `clients_not_yet_done()` predicate (copy, downcast to `SearchPBClient`)
+6. Fix tests 21/22/23/19/20: add `results_ok()` to `invariants: vec![...]`
+
+**Note:** test23 also has a stub always-true `no_double_append` invariant — replace it
+entirely with `results_ok()` (removing the stub).
+
+---
+
+### Lab 3 Gap Analysis
+
+**File:** `labs/lab3/tests/lab3_tests.rs`
+
+| Test | Gap | Fix |
+|------|-----|-----|
+| `test20_basic_search` | No `results_ok()`, no liveness goal | Add both |
+| `test22_two_clients_search` | No `results_ok()`, no liveness goal | Add both |
+| `test25_single_client_dfs` | Only `logs_consistent()` | Add `results_ok()` |
+| `test26_multi_client_dfs` | Only `logs_consistent()` | Add `results_ok()` |
+| `test11_clears_memory` | Body is a comment | Add BFS GC check |
+
+**Root cause:** `make_search_state` uses raw `PaxosClient` nodes — there is no wrapper
+that records expected vs. received results, so `results_ok()` cannot be implemented.
+
+**Changes needed:**
+1. Add `SearchPaxosClient` wrapper struct (analogous to `SearchClient` in Lab 1):
+   - Fields: `inner: PaxosClient`, `remaining: Vec<KvCommand>`, `expected: Vec<Option<KvResult>>`,
+     `received: Vec<KvResult>`, `done: bool`, `result_was_wrong: bool`
+   - `handle()`: delegate to inner, check result against expected, set `result_was_wrong` flag
+2. Update `make_search_state` to use `SearchPaxosClient` instead of raw `PaxosClient`
+3. Add `results_ok()` predicate (downcasts to `SearchPaxosClient`)
+4. Add `clients_not_yet_done()` predicate (downcasts to `SearchPaxosClient`)
+5. Add `assert_goal_found!` macro (copy from Lab 1)
+6. Fix test20: add `results_ok()` + liveness run via `assert_goal_found!`
+7. Fix test22: same
+8. Fix test25/test26: add `results_ok()` to existing `invariants`
+9. Fix `test11_clears_memory`: add BFS phase verifying `first_non_cleared()` advances
+
+**Note on `PaxosClient`:** The student's `PaxosClient` issues requests via a Paxos
+broadcast. `SearchPaxosClient` wraps it, drives it through a command sequence, and
+observes results through the same `PaxosReply` message path the inner client handles.
+
+---
+
+### Lab 4 Gap Analysis
+
+**File:** `labs/lab4/tests/lab4_tests.rs`
+
+| Test Group | Gap | Fix |
+|------------|-----|-----|
+| `test_ss_01`–`test_ss_09` | `rs.start()` then no assertions — skeleton | Implement run test bodies |
+| `test_tx_01`–`test_tx_07` | `rs.start()` then no assertions — skeleton | Implement run test bodies |
+| `test_ss_10`–`test_ss_14` | Pure `panic!("not yet implemented")` | Wire up BFS search |
+| `test_tx_08`–`test_tx_12` | Pure `panic!("not yet implemented")` | Wire up BFS search |
+
+**Lab 4 is the largest task.** Requires reading `lab4/src/lib.rs` to understand:
+- `ShardStoreServer`, `ShardStoreClient`, `TransactionalKVStore` public APIs
+- Message types available for the search state (`Msg` enum variants)
+- How sub-nodes (embedded `PaxosServer`) are addressed
+
+**Approach:**
+1. Read `lab4/src/lib.rs` for type inventory
+2. Add `SearchShardClient` wrapper (analogous to `SearchClient` in Lab 1)
+3. Implement run test bodies (ss_01–09, tx_01–07) with `send_and_await` helper
+4. Wire BFS tests (ss_10–14, tx_08–12): build `SearchState`, add `results_ok()` + invariants
+
+---
+
+### Known Permanent Limitations
+
+These gaps from the Java suite are documented as deliberate omissions:
+
+- **Full `APPENDS_LINEARIZABLE` prefix-ordering** requires storing per-step intermediate results
+  across BFS states. The `SearchClient` pattern only stores `result_was_wrong` (a boolean),
+  not the full sequence. `appends_linearizable()` currently delegates to `results_ok()`.
+- **Network partition injection in BFS** — the Rust checker has no `partition()` primitive.
+  BFS explores all message-drop orderings naturally, but explicit partition phases are omitted.
+- **Crash+restart in BFS** — `RunState` nodes cannot be killed/restarted mid-search.
+  Crashes are simulated in live tests via `net.deregister()`.
+- **`maxTimeSecs` time-based BFS limit** — only `max_depth` is supported. Java's time-based
+  cutoff is replaced by a fixed depth limit chosen empirically.
+- **`assertMaxWaitTimeLessThan` latency measurement** — not feasible in the model checker.
+  Only applicable in live (`RunState`) tests, and currently omitted there too.
