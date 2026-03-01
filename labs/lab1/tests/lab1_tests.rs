@@ -16,7 +16,7 @@ use checker::search_state::{NodeBox, SearchState};
 use checker::{assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
 use framework::{Address, Client, Node, Out};
 use lab1::{
-    AMOCommand, ClientTimer, Msg, Request, SimpleClient, SimpleServer, TimerMsg, CLIENT_RETRY_MS,
+    AMOCommand, Msg, Request, SimpleClient, SimpleServer, TimerMsg,
 };
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
@@ -105,10 +105,21 @@ fn forward_out(inner_out: &mut Out<SimpleClient>, out: &mut Out<SearchClient>) {
 }
 
 /// Issue a KvCommand through the student's SimpleClient by calling `send_command`.
-fn issue_command(inner: &mut SimpleClient, cmd: KvCommand, out: &mut Out<SearchClient>) {
+/// Returns `true` if the student's `send_command` produced at least one timer.
+fn issue_command(inner: &mut SimpleClient, cmd: KvCommand, out: &mut Out<SearchClient>) -> bool {
     let mut inner_out = Out::<SimpleClient>::new();
     inner.send_command(cmd, &mut inner_out);
-    forward_out(&mut inner_out, out);
+    // Drain messages first
+    for env in inner_out.drain_messages() {
+        out.send(env.to, env.msg);
+    }
+    // Drain timers — record whether any were set
+    let timers = inner_out.drain_timers();
+    let has_timer = !timers.is_empty();
+    for env in timers {
+        out.set_timer(env.timer, env.min_ms, env.max_ms);
+    }
+    has_timer
 }
 
 /// A self-driving wrapper around the student's `SimpleClient` for model checking.
@@ -120,15 +131,33 @@ fn issue_command(inner: &mut SimpleClient, cmd: KvCommand, out: &mut Out<SearchC
 struct SearchClient {
     inner: SimpleClient,
     remaining: Vec<KvCommand>,
+    /// Expected result for each pending command, parallel to `remaining`.
+    /// `None` means "any result is acceptable" (used for Gets in multi-client tests).
+    expected_results: Vec<Option<KvResult>>,
     pub done: bool,
+    /// Set to `true` if a received result didn't match the expected value.
+    pub result_was_wrong: bool,
+    /// Set to `true` if the student's `on_timer` arms a new timer after `done`.
+    pub timer_armed_after_done: bool,
+    /// Set to `true` once `send_command` produces at least one timer output.
+    pub timer_set_in_send_command: bool,
 }
 
 impl SearchClient {
-    fn new(address: Address, server: Address, commands: Vec<KvCommand>) -> Self {
+    fn new(
+        address: Address,
+        server: Address,
+        commands: Vec<KvCommand>,
+        expected_results: Vec<Option<KvResult>>,
+    ) -> Self {
         SearchClient {
             inner: SimpleClient::new(address, server),
             remaining: commands,
+            expected_results,
             done: false,
+            result_was_wrong: false,
+            timer_armed_after_done: false,
+            timer_set_in_send_command: false,
         }
     }
 }
@@ -144,7 +173,9 @@ impl Node for SearchClient {
 
         if !self.remaining.is_empty() {
             let cmd = self.remaining[0].clone();
-            issue_command(&mut self.inner, cmd, out);
+            if issue_command(&mut self.inner, cmd, out) {
+                self.timer_set_in_send_command = true;
+            }
         } else {
             self.done = true;
         }
@@ -157,28 +188,61 @@ impl Node for SearchClient {
         forward_out(&mut inner_out, out);
 
         if !had_result && self.inner.has_result() {
+            // Check the result against the expected value before consuming it.
+            if let Some(ref amo_result) = self.inner.result {
+                if let Some(expected_opt) = self.expected_results.first() {
+                    if let Some(expected) = expected_opt {
+                        if &amo_result.result != expected {
+                            self.result_was_wrong = true;
+                        }
+                    }
+                    // None => skip check
+                }
+            }
             if !self.remaining.is_empty() {
                 self.remaining.remove(0);
+                self.expected_results.remove(0);
             }
+            // Reset inner state so the next command starts fresh
+            self.inner.result = None;
+            self.inner.pending = None;
+
             if self.remaining.is_empty() {
                 self.done = true;
             } else {
                 let cmd = self.remaining[0].clone();
-                issue_command(&mut self.inner, cmd, out);
+                if issue_command(&mut self.inner, cmd, out) {
+                    self.timer_set_in_send_command = true;
+                }
             }
         }
     }
 
     fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        let was_done = self.done;
         let mut inner_out = Out::<SimpleClient>::new();
         self.inner.on_timer(timer, &mut inner_out);
+        // If already done when this timer fired, check whether the student
+        // re-armed a new timer. A correct on_timer guards on pending/result
+        // and produces no timer output once done. A buggy unconditional
+        // set_timer would re-arm here — record that in the flag.
+        // Drain timers to keep BFS finite regardless.
+        let new_timers = inner_out.drain_timers();
+        if was_done && !new_timers.is_empty() {
+            self.timer_armed_after_done = true;
+        }
         forward_out(&mut inner_out, out);
     }
 }
-
 /// Build a SearchState with 1 student SimpleServer + `n_clients` SearchClients.
 /// Each client is given the same `commands_per_client` sequence.
-fn make_search_state(n_clients: usize, commands_per_client: Vec<KvCommand>) -> SearchState {
+/// `expected_per_client` provides the expected result for each command position
+/// (`None` = skip check, used for Gets in multi-client tests).
+fn make_search_state(
+    n_clients: usize,
+    commands_per_client: Vec<KvCommand>,
+    expected_per_client: Vec<Option<KvResult>>,
+) -> SearchState {
     let srv = server_addr();
     let mut nodes: Vec<(Address, NodeBox)> =
         vec![(srv.clone(), NodeBox::new(SimpleServer::new(srv.clone())))];
@@ -190,17 +254,24 @@ fn make_search_state(n_clients: usize, commands_per_client: Vec<KvCommand>) -> S
                 addr,
                 srv.clone(),
                 commands_per_client.clone(),
+                expected_per_client.clone(),
             )),
         ));
     }
     SearchState::new(nodes)
 }
 
-/// Invariant placeholder (RESULTS_OK analog).
-/// Full linearizability checking would require inspecting client node state via
-/// downcasting — this placeholder always returns true and relies on liveness goals.
+/// Invariant: every received result must match the expected value for that
+/// command position. The check is recorded eagerly in `handle()` via
+/// `result_was_wrong` so the flag persists across BFS states.
 fn results_ok() -> StatePredicate<SearchState> {
-    StatePredicate::new("results ok", |_s: &SearchState| true)
+    StatePredicate::new("results ok", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchClient>()
+                .map_or(true, |c| !c.result_was_wrong)
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -589,32 +660,100 @@ fn test09_multi_client_same_key_unreliable() {
     rs.stop();
 }
 
-/// test10: BFS — single client Put+Append+Get, checks no violation.
+/// test10: BFS — single client Put+Append+Get.
+///
+/// Phase 1 (safety): BFS with depth limit. Checks `results_ok` holds at every
+///   reachable state — every reply must match the expected KV result.
+///
+/// Phase 2 (timer cleanup): BFS checks that once the client is done (all
+///   commands completed), its `on_timer` does not re-arm a new timer.
+///   A buggy unconditional `set_timer` keeps firing after done.
+///
+/// Phase 3 (send_command sets a timer): BFS checks that `send_command` produced
+///   at least one timer, which is required for the retry path on lossy networks.
 #[test]
 #[ignore = "requires student implementation"]
 fn test10_single_client_put_append_get_search() {
-    let initial = make_search_state(
-        1,
-        vec![
-            KvCommand::Put {
-                key: "foo".into(),
-                value: "bar".into(),
-            },
-            KvCommand::Append {
-                key: "foo".into(),
-                value: "2".into(),
-            },
-            KvCommand::Get { key: "foo".into() },
-        ],
-    );
+    let cmds = vec![
+        KvCommand::Put {
+            key: "foo".into(),
+            value: "bar".into(),
+        },
+        KvCommand::Append {
+            key: "foo".into(),
+            value: "2".into(),
+        },
+        KvCommand::Get { key: "foo".into() },
+    ];
+    let expected = vec![
+        Some(KvResult::Ok),
+        Some(KvResult::Ok),
+        Some(KvResult::Value(Some("bar2".into()))),
+    ];
+
+    // ---- Phase 1: results_ok safety check (bounded) --------------------------
     let result = run_search(SearchConfig {
-        initial,
+        initial: make_search_state(1, cmds.clone(), expected.clone()),
         invariants: vec![results_ok()],
         max_depth: Some(50),
         use_dfs: false,
         prune: vec![],
     });
     assert_no_violation!(result);
+
+    // ---- Phase 2: timer-cleanup check (bounded) -------------------------------
+    //
+    // SearchClient.on_timer records `timer_armed_after_done = true` if the
+    // student's handler re-arms a timer after the workload is complete.
+    // A correct on_timer guards on pending/result and produces no new timer
+    // once done.
+    let no_timer_armed_after_done = checker::StatePredicate::new(
+        "no timer armed after client done",
+        |s: &checker::search_state::SearchState| {
+            s.nodes.values().all(|node| {
+                node.as_any()
+                    .downcast_ref::<SearchClient>()
+                    .map_or(true, |c| !c.timer_armed_after_done)
+            })
+        },
+    );
+    let result2 = run_search(SearchConfig {
+        initial: make_search_state(1, cmds.clone(), expected.clone()),
+        invariants: vec![no_timer_armed_after_done],
+        max_depth: Some(50),
+        use_dfs: false,
+        prune: vec![],
+    });
+    assert_no_violation!(result2);
+
+    // ---- Phase 3: send_command sets a timer -----------------------------------
+    //
+    // SearchClient.issue_command records `timer_set_in_send_command = true` if
+    // the student's send_command produces at least one timer.  Without this
+    // timer the retry path is never exercised and the client stalls on a lossy
+    // network.
+    let timer_set = checker::StatePredicate::new(
+        "send_command sets a retry timer",
+        |s: &checker::search_state::SearchState| {
+            s.nodes.values().all(|node| {
+                node.as_any()
+                    .downcast_ref::<SearchClient>()
+                    .map_or(true, |c| {
+                        let issued_at_least_one =
+                            c.done || c.inner.result.is_some() || c.inner.pending.is_some();
+                        !issued_at_least_one || c.timer_set_in_send_command
+                    })
+            })
+        },
+    );
+    let result3 = run_search(SearchConfig {
+        initial: make_search_state(1, cmds, expected),
+        invariants: vec![timer_set],
+        max_depth: Some(10),
+        use_dfs: false,
+        prune: vec![],
+    });
+    assert_no_violation!(result3);
 }
 
 /// test11: BFS — single client Append+Append+Get, exhausts state space.
@@ -633,6 +772,11 @@ fn test11_single_client_append_append_get_search() {
                 value: "b".into(),
             },
             KvCommand::Get { key: "k".into() },
+        ],
+        vec![
+            Some(KvResult::Ok),
+            Some(KvResult::Ok),
+            Some(KvResult::Value(Some("ab".into()))),
         ],
     );
     let result = run_search(SearchConfig {
@@ -657,6 +801,10 @@ fn test12_two_clients_different_keys_search() {
                 value: "v".into(),
             },
             KvCommand::Get { key: "k".into() },
+        ],
+        vec![
+            Some(KvResult::Ok),
+            Some(KvResult::Value(Some("v".into()))),
         ],
     );
     let result = run_search(SearchConfig {
@@ -689,6 +837,11 @@ fn test13_two_clients_same_key_appends_search() {
                 value: "z".into(),
             },
         ],
+        vec![
+            Some(KvResult::Ok),
+            Some(KvResult::Ok),
+            Some(KvResult::Ok),
+        ],
     );
     let result = run_search(SearchConfig {
         initial,
@@ -717,7 +870,15 @@ fn test14_multi_command_bfs() {
             ]
         })
         .collect();
-    let initial = make_search_state(1, cmds);
+    let expected: Vec<Option<KvResult>> = (0..3)
+        .flat_map(|i| {
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some(format!("v{}", i)))),
+            ]
+        })
+        .collect();
+    let initial = make_search_state(1, cmds, expected);
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
@@ -745,7 +906,15 @@ fn test15_multi_command_dfs() {
             ]
         })
         .collect();
-    let initial = make_search_state(1, cmds);
+    let expected: Vec<Option<KvResult>> = (0..3)
+        .flat_map(|i| {
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some(format!("v{}", i)))),
+            ]
+        })
+        .collect();
+    let initial = make_search_state(1, cmds, expected);
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
@@ -773,7 +942,17 @@ fn test16_two_client_dfs() {
             ]
         })
         .collect();
-    let initial = make_search_state(2, cmds);
+    // Both clients write vi to ki with the same values, so Get ki always
+    // returns Value(Some("vi")) regardless of interleaving order.
+    let expected: Vec<Option<KvResult>> = (0..3)
+        .flat_map(|i| {
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some(format!("v{}", i)))),
+            ]
+        })
+        .collect();
+    let initial = make_search_state(2, cmds, expected);
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
