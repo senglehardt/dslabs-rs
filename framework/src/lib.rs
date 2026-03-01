@@ -115,7 +115,7 @@ pub trait Application: Clone + fmt::Debug + PartialEq + Eq + Hash {
 /// Clients are "closed-loop": they will only ever have **one** outstanding
 /// command at a time.  The testing infrastructure always waits for the
 /// previous result before issuing the next command.
-pub trait Client {
+pub trait Client: Node {
     /// The command type this client sends.
     type Command: Command;
     /// The result type this client receives.
@@ -123,9 +123,9 @@ pub trait Client {
 
     /// Send a command to the system.
     ///
-    /// This should dispatch the command and return **immediately** — no
-    /// blocking, sleeping, or thread spawning.
-    fn send_command(&mut self, cmd: Self::Command);
+    /// Use `out` to emit the initial message(s) and set any retry timer(s).
+    /// This should return **immediately** — no blocking, sleeping, or thread spawning.
+    fn send_command(&mut self, cmd: Self::Command, out: &mut Out<Self>);
 
     /// Returns `true` if a result has been received for the most recently
     /// sent command.

@@ -168,7 +168,7 @@ impl Client for PingClient {
     type Command = Ping;
     type Result = Pong;
 
-    fn send_command(&mut self, _cmd: Ping) {
+    fn send_command(&mut self, cmd: Ping, out: &mut Out<Self>) {
         todo!()
     }
 

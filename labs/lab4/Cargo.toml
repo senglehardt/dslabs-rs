@@ -15,3 +15,4 @@ framework = { workspace = true }
 checker = { workspace = true }
 lab3 = { workspace = true }
 serde = { workspace = true }
+runner = { workspace = true }
