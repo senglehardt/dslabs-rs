@@ -38,6 +38,8 @@ struct NetworkInner {
     drop_counter: u64,
     /// Active partition rules. Each entry blocks bidirectional traffic between two groups.
     partitions: Vec<(HashSet<Address>, HashSet<Address>)>,
+    /// Count of messages successfully delivered to each address (not dropped, not partitioned).
+    messages_received: HashMap<Address, u64>,
 }
 
 impl NetworkInner {
@@ -88,6 +90,7 @@ impl Network {
                 drop_rate_pct: 0,
                 drop_counter: 0,
                 partitions: Vec::new(),
+                messages_received: HashMap::new(),
             })),
         }
     }
@@ -126,7 +129,9 @@ impl Network {
         }
         if let Some(tx) = inner.senders.get(&to) {
             // Silently drop on full or disconnected channel
-            let _ = tx.try_send(delivery);
+            if tx.try_send(delivery).is_ok() {
+                *inner.messages_received.entry(to).or_insert(0) += 1;
+            }
         }
     }
 
@@ -191,6 +196,20 @@ impl Network {
     pub fn heal_partition(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.partitions.clear();
+    }
+
+    /// Return the number of messages successfully delivered to `addr` so far.
+    ///
+    /// Used by message-count tests to verify protocol efficiency.
+    pub fn num_messages_sent_to(&self, addr: &Address) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner.messages_received.get(addr).copied().unwrap_or(0)
+    }
+
+    /// Reset all message counters to zero.
+    pub fn reset_message_counts(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.messages_received.clear();
     }
 }
 
