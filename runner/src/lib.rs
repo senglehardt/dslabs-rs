@@ -15,6 +15,7 @@
 //! This crate uses `std::thread` and `std::sync::mpsc` only — no async runtime.
 
 pub mod client_bridge;
+pub mod client_worker;
 pub mod network;
 pub mod run_state;
 

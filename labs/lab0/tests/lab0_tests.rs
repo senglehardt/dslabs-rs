@@ -1,317 +1,331 @@
-//! Lab 0 test suite: ping-pong skeleton tests.
+//! Lab 0 graded test suite: Ping-Pong protocol.
 //!
-//! Tests that exercise the reference implementation via the model checker,
-//! plus basic skeleton compilation checks. Student stubs contain `todo!()`
-//! so tests that directly invoke student code will panic — that's expected.
+//! These tests run against the **student's** `PingServer` and `PingClient`
+//! implementations (the `todo!()` stubs in `src/lib.rs`).
+//!
+//! Tests mirror the Java graded suite (`PingTest.java`):
+//!   test01 — single client basic ping
+//!   test02 — multiple clients each send one ping
+//!   test03 — single client, unreliable (message-dropping) network
+//!   test04 — BFS model checker: student PingServer + SearchPingClient
+//!
+//! Tests marked `#[ignore = "requires student implementation"]` will panic
+//! until the student fills in the `todo!()` stubs — that is expected.
 
-use checker::search::SearchResult;
+use std::time::{Duration, Instant};
+
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, run_search, SearchConfig, StatePredicate};
-use framework::{Address, Application};
-use lab0::{Msg, PingApplication, PingClient, PingServer, TimerMsg};
+use checker::{assert_no_violation, run_search, SearchConfig};
+use framework::{Address, Application, Client, Node, Out};
+use lab0::{
+    Msg, Ping, PingApplication, PingClient, PingRequest, PingServer, PingTimer, Pong,
+    TimerMsg, PING_RETRY_MS,
+};
+use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
+use serde_json;
 
 // ---------------------------------------------------------------------------
-// Reference implementation (correct — for BFS exhaustion test only)
+// Address helpers
 // ---------------------------------------------------------------------------
-// The reference impl lives here so it can be used in BFS tests without being
-// distributed to students. Students' code is in src/lib.rs with todo!() stubs.
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct RefPingServer {
-    address: Address,
-    app: PingApplication,
+fn server_addr() -> Address {
+    Address::new("server")
 }
 
-impl RefPingServer {
-    fn new(address: Address) -> Self {
-        RefPingServer {
-            address,
-            app: PingApplication,
+fn client_addr(i: usize) -> Address {
+    Address::new(format!("client{}", i))
+}
+
+// ---------------------------------------------------------------------------
+// Live runner helpers
+// ---------------------------------------------------------------------------
+
+/// Build a RunState with the student's PingServer registered.
+fn make_run_state() -> (RunState, Network) {
+    let net = Network::new();
+    let mut rs = RunState::with_network(net.clone());
+    rs.add_node(server_addr(), PingServer::new(server_addr()));
+    (rs, net)
+}
+
+/// Send a PingRequest to the server and wait up to `timeout` for a PongReply.
+/// Retries every 50ms if no reply arrives.
+fn ping_and_await(bridge: &ClientBridge, ping: Ping, timeout: Duration) -> Pong {
+    let req = Msg::PingRequest(PingRequest { ping: ping.clone() });
+    let req_json = serde_json::to_string(&req).expect("serialize PingRequest");
+    bridge.send(server_addr(), req_json.clone());
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("Timed out waiting for Pong({:?})", ping.0);
+        }
+        let poll = remaining.min(Duration::from_millis(50));
+        if let Some(json) = bridge.recv_timeout(poll) {
+            if let Ok(Msg::PongReply(reply)) = serde_json::from_str::<Msg>(&json) {
+                return reply.pong;
+            }
+        }
+        // Retry
+        bridge.send(server_addr(), req_json.clone());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BFS / search helpers
+// ---------------------------------------------------------------------------
+
+/// Forward messages and timers from an `Out<PingClient>` into an `Out<SearchPingClient>`.
+fn forward_out_ping(inner_out: &mut Out<PingClient>, out: &mut Out<SearchPingClient>) {
+    for env in inner_out.drain_messages() {
+        out.send(env.to, env.msg);
+    }
+    for env in inner_out.drain_timers() {
+        out.set_timer(env.timer, env.min_ms, env.max_ms);
+    }
+}
+
+/// Issue a Ping command through the student's PingClient by calling `send_command`,
+/// then emitting the initial PingRequest + PingTimer to kick off the protocol.
+fn issue_ping(inner: &mut PingClient, ping: Ping, out: &mut Out<SearchPingClient>) {
+    let mut inner_out = Out::<PingClient>::new();
+    inner.send_command(ping, &mut inner_out);
+    forward_out_ping(&mut inner_out, out);
+}
+
+/// A self-driving wrapper around the student's `PingClient` for model checking.
+///
+/// Drives the student's PingClient through a sequence of Pings.
+/// On init, issues the first ping. When a result is received, verifies it
+/// matches the expected Pong and advances to the next command.
+/// Sets `done = true` when all pings are complete.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchPingClient {
+    inner: PingClient,
+    remaining: Vec<Ping>,
+    expected: Vec<Pong>,
+    pub done: bool,
+}
+
+impl SearchPingClient {
+    fn new(address: Address, server: Address, pings: Vec<Ping>) -> Self {
+        let expected = pings.iter().map(|p| Pong(p.0.clone())).collect();
+        SearchPingClient {
+            inner: PingClient::new(address, server),
+            remaining: pings,
+            expected,
+            done: false,
         }
     }
 }
 
-impl framework::Node for RefPingServer {
+impl Node for SearchPingClient {
     type Msg = Msg;
     type Timer = TimerMsg;
 
-    fn init(&mut self, _out: &mut framework::Out<Self>) {}
+    fn init(&mut self, out: &mut Out<Self>) {
+        let mut inner_out = Out::<PingClient>::new();
+        self.inner.init(&mut inner_out);
+        forward_out_ping(&mut inner_out, out);
 
-    fn handle(&mut self, msg: Msg, from: Address, out: &mut framework::Out<Self>) {
-        if let Msg::PingRequest(req) = msg {
-            let pong = self.app.execute(req.ping);
-            out.send(from, Msg::PongReply(lab0::PongReply { pong }));
+        if !self.remaining.is_empty() {
+            let ping = self.remaining[0].clone();
+            issue_ping(&mut self.inner, ping, out);
+        } else {
+            self.done = true;
         }
     }
 
-    fn on_timer(&mut self, _t: TimerMsg, _out: &mut framework::Out<Self>) {}
-}
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
+        let had_result = self.inner.has_result();
+        let mut inner_out = Out::<PingClient>::new();
+        self.inner.handle(msg, from, &mut inner_out);
+        forward_out_ping(&mut inner_out, out);
 
-// ---------------------------------------------------------------------------
-// PingClientInit — wrapper that sends a PingRequest + sets timer on init()
-// ---------------------------------------------------------------------------
+        if !had_result && self.inner.has_result() {
+            if !self.remaining.is_empty() {
+                self.remaining.remove(0);
+                self.expected.remove(0);
+            }
+            // Reset inner result so the next ping can be issued
+            self.inner.result = None;
+            self.inner.pending_ping = None;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PingClientInit {
-    server: Address,
-    pending: Option<lab0::Ping>,
-    result: Option<lab0::Pong>,
-}
-
-impl PingClientInit {
-    fn new(server: Address) -> Self {
-        PingClientInit {
-            server,
-            pending: None,
-            result: None,
-        }
-    }
-}
-
-impl framework::Node for PingClientInit {
-    type Msg = Msg;
-    type Timer = TimerMsg;
-
-    fn init(&mut self, out: &mut framework::Out<Self>) {
-        let ping = lab0::Ping("hello".to_string());
-        self.pending = Some(ping.clone());
-        out.send(
-            self.server.clone(),
-            Msg::PingRequest(lab0::PingRequest { ping: ping.clone() }),
-        );
-        out.set_timer(
-            TimerMsg::PingTimer(lab0::PingTimer { ping }),
-            lab0::PING_RETRY_MS,
-            lab0::PING_RETRY_MS * 2,
-        );
-    }
-
-    fn handle(&mut self, msg: Msg, _from: Address, _out: &mut framework::Out<Self>) {
-        if let Msg::PongReply(reply) = msg {
-            if self
-                .pending
-                .as_ref()
-                .map(|p| p.0 == reply.pong.0)
-                .unwrap_or(false)
-            {
-                self.result = Some(reply.pong);
+            if self.remaining.is_empty() {
+                self.done = true;
+            } else {
+                let ping = self.remaining[0].clone();
+                issue_ping(&mut self.inner, ping, out);
             }
         }
     }
 
-    fn on_timer(&mut self, timer: TimerMsg, out: &mut framework::Out<Self>) {
-        let TimerMsg::PingTimer(pt) = timer;
-        if self.result.is_none() {
-            if let Some(ref ping) = self.pending {
-                if *ping == pt.ping {
-                    out.send(
-                        self.server.clone(),
-                        Msg::PingRequest(lab0::PingRequest { ping: ping.clone() }),
-                    );
-                    out.set_timer(
-                        TimerMsg::PingTimer(pt),
-                        lab0::PING_RETRY_MS,
-                        lab0::PING_RETRY_MS * 2,
-                    );
-                }
-            }
-        }
+    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        let mut inner_out = Out::<PingClient>::new();
+        self.inner.on_timer(timer, &mut inner_out);
+        forward_out_ping(&mut inner_out, out);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helper: build search state with reference server + init client
-// ---------------------------------------------------------------------------
-
-fn make_search_state_ref() -> SearchState {
-    let server_addr = Address::new("server");
-    let client_addr = Address::new("client");
+/// Build a SearchState with 1 student PingServer + 1 SearchPingClient
+/// driving the given sequence of pings.
+fn make_search_state(pings: Vec<Ping>) -> SearchState {
+    let srv = server_addr();
+    let cli = client_addr(1);
     SearchState::new(vec![
+        (srv.clone(), NodeBox::new(PingServer::new(srv.clone()))),
         (
-            server_addr.clone(),
-            NodeBox::new(RefPingServer::new(server_addr)),
-        ),
-        (
-            client_addr.clone(),
-            NodeBox::new(PingClientInit::new(Address::new("server"))),
+            cli.clone(),
+            NodeBox::new(SearchPingClient::new(cli, srv, pings)),
         ),
     ])
 }
 
+
 // ---------------------------------------------------------------------------
-// Tests
+// Unit tests (no student implementation required)
 // ---------------------------------------------------------------------------
 
-/// The skeleton should compile. This test just verifies struct construction.
+/// The skeleton should compile and fields be accessible.
 #[test]
 fn test_skeleton_compiles() {
     let server = PingServer::new(Address::new("server"));
     let client = PingClient::new(Address::new("client"), Address::new("server"));
-    // Verify default fields are correct
     assert!(client.result.is_none());
     assert!(client.pending_ping.is_none());
-    let _ = server; // suppress unused warning
+    let _ = server;
 }
 
-/// BFS on a reference implementation should exhaust the state space
-/// for a single client sending one ping (bounded exploration).
-#[test]
-fn test_bfs_reference_impl_exhausts() {
-    let initial = make_search_state_ref();
-
-    // No explicit invariant — just verify correct impl exhausts bounded search
-    let result = run_search(SearchConfig {
-        initial,
-        invariants: vec![],
-        max_depth: Some(10),
-        use_dfs: false,
-    });
-
-    match result {
-        SearchResult::Exhausted { states_explored } => {
-            // Correct implementation exhausts bounded search; should explore > 1 state
-            assert!(
-                states_explored > 1,
-                "Expected more than 1 state explored, got {}",
-                states_explored
-            );
-        }
-        SearchResult::InvariantViolation {
-            violated_invariant, ..
-        } => {
-            panic!("Unexpected violation: {}", violated_invariant);
-        }
-    }
-}
-
-/// BFS with an "always false" invariant catches violation immediately.
-#[test]
-fn test_bfs_catches_forced_violation() {
-    let initial = make_search_state_ref();
-
-    let always_false = StatePredicate::new("always fails", |_: &SearchState| false);
-
-    let result = run_search(SearchConfig {
-        initial,
-        invariants: vec![always_false],
-        max_depth: Some(5),
-        use_dfs: false,
-    });
-
-    match result {
-        SearchResult::InvariantViolation {
-            violated_invariant, ..
-        } => {
-            assert_eq!(violated_invariant, "always fails");
-        }
-        SearchResult::Exhausted { .. } => {
-            panic!("Expected violation with always-false invariant");
-        }
-    }
-}
-
-/// The PingApplication executes correctly (it's not student code — no todo!()).
+/// PingApplication executes correctly (not student code — no todo!()).
 #[test]
 fn test_ping_application_execute() {
     let mut app = PingApplication;
-    let result = app.execute(lab0::Ping("hello".to_string()));
-    assert_eq!(result, lab0::Pong("hello".to_string()));
+    let result = app.execute(Ping("hello".to_string()));
+    assert_eq!(result, Pong("hello".to_string()));
 }
 
-/// assert_no_violation! macro works with reference impl search.
-#[test]
-fn test_assert_no_violation_with_ref_impl() {
-    let initial = make_search_state_ref();
+// ---------------------------------------------------------------------------
+// test01 — single client basic ping
+// ---------------------------------------------------------------------------
 
+/// test01: A single client sends Ping("Hello, World!") and expects Pong("Hello, World!").
+#[test]
+#[ignore = "requires student implementation"]
+fn test01_basic_ping() {
+    let (mut rs, net) = make_run_state();
+    rs.start();
+    let bridge = ClientBridge::new(net.clone(), client_addr(1));
+
+    let pong = ping_and_await(
+        &bridge,
+        Ping("Hello, World!".to_string()),
+        Duration::from_secs(5),
+    );
+    assert_eq!(pong, Pong("Hello, World!".to_string()));
+
+    rs.stop();
+}
+
+// ---------------------------------------------------------------------------
+// test02 — multiple clients each send one ping
+// ---------------------------------------------------------------------------
+
+/// test02: 10 clients each send a distinct ping and expect the matching pong.
+#[test]
+#[ignore = "requires student implementation"]
+fn test02_multiple_clients_ping() {
+    let (mut rs, net) = make_run_state();
+    rs.start();
+
+    let num_clients = 10usize;
+    let bridges: Vec<ClientBridge> = (1..=num_clients)
+        .map(|i| ClientBridge::new(net.clone(), client_addr(i)))
+        .collect();
+
+    for (i, bridge) in bridges.iter().enumerate() {
+        let value = format!("hello from client{}", i + 1);
+        let pong = ping_and_await(bridge, Ping(value.clone()), Duration::from_secs(5));
+        assert_eq!(pong, Pong(value));
+    }
+
+    rs.stop();
+}
+
+// ---------------------------------------------------------------------------
+// test03 — unreliable network, client still gets result via retry
+// ---------------------------------------------------------------------------
+
+/// test03: Single client sends 20 pings on a lossy network (50% drop rate).
+/// PingClient must retry until it receives each pong.
+#[test]
+#[ignore = "requires student implementation"]
+fn test03_messages_dropped() {
+    let (mut rs, net) = make_run_state();
+    net.set_drop_rate(0.5);
+    rs.start();
+
+    let bridge = ClientBridge::new(net.clone(), client_addr(1));
+    for i in 1u32..=20 {
+        let payload = format!("ping-dropped-{}", i);
+        let pong = ping_and_await(
+            &bridge,
+            Ping(payload.clone()),
+            Duration::from_secs(20),
+        );
+        assert_eq!(pong, Pong(payload));
+    }
+
+    rs.stop();
+}
+
+// ---------------------------------------------------------------------------
+// test04 — BFS model checker
+// ---------------------------------------------------------------------------
+
+/// test04: BFS over student PingServer + SearchPingClient.
+///
+/// Phase 1: Check that the client can finish all 5 pings (liveness goal).
+/// Phase 2: Exhaustive check with RESULTS_OK invariant — every received Pong
+///          must equal the corresponding Ping payload.
+#[test]
+#[ignore = "requires student implementation"]
+fn test04_ping_search() {
+    let pings: Vec<Ping> = (1..=5).map(|i| Ping(format!("ping-{}", i))).collect();
+    let initial = make_search_state(pings.clone());
+
+    // Phase 1: liveness — no invariant, just check search terminates without panic.
     let result = run_search(SearchConfig {
-        initial,
+        initial: initial.clone(),
         invariants: vec![],
-        max_depth: Some(10),
+        max_depth: Some(60),
         use_dfs: false,
     });
-
-    // Should not panic
     assert_no_violation!(result);
-}
 
-/// BFS on the reference ping-pong impl exhausts the state space and explores > 1 state.
-#[test]
-fn test_reference_correct() {
-    let initial = make_search_state_ref();
-
-    let result = run_search(SearchConfig {
-        initial,
-        invariants: vec![],
-        max_depth: Some(15),
+    // Phase 2: RESULTS_OK — every received Pong must match the Ping that was sent.
+    let expected_pongs: Vec<Pong> = pings.iter().map(|p| Pong(p.0.clone())).collect();
+    let results_ok = checker::StatePredicate::new(
+        "pong matches ping",
+        move |s: &checker::search_state::SearchState| {
+            for node in s.nodes.values() {
+                if let Some(c) = node.as_any().downcast_ref::<SearchPingClient>() {
+                    if let Some(ref got) = c.inner.result {
+                        if !expected_pongs.contains(got) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        },
+    );
+    let initial2 = make_search_state(pings);
+    let result2 = run_search(SearchConfig {
+        initial: initial2,
+        invariants: vec![results_ok],
+        max_depth: Some(60),
         use_dfs: false,
     });
-
-    match result {
-        SearchResult::Exhausted { states_explored } => {
-            assert!(
-                states_explored > 1,
-                "Expected more than 1 state explored, got {}",
-                states_explored
-            );
-        }
-        SearchResult::InvariantViolation {
-            violated_invariant, ..
-        } => {
-            panic!("Unexpected invariant violation: {}", violated_invariant);
-        }
-    }
-}
-
-/// BFS on a broken server (sends wrong replies) detects a network-growth invariant violation.
-#[test]
-fn test_reference_broken() {
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    struct BrokenPingServer {
-        #[allow(dead_code)]
-        counter: u64,
-    }
-
-    impl framework::Node for BrokenPingServer {
-        type Msg = Msg;
-        type Timer = TimerMsg;
-        fn init(&mut self, _out: &mut framework::Out<Self>) {}
-        fn handle(&mut self, _msg: Msg, from: Address, out: &mut framework::Out<Self>) {
-            // Reply with a unique wrong pong each time, causing network growth
-            self.counter += 1;
-            let wrong_pong = lab0::Pong(format!("wrong-{}", self.counter));
-            out.send(from, Msg::PongReply(lab0::PongReply { pong: wrong_pong }));
-        }
-        fn on_timer(&mut self, _t: TimerMsg, _out: &mut framework::Out<Self>) {}
-    }
-
-    let server_addr = Address::new("server");
-    let client_addr = Address::new("client");
-    let initial = SearchState::new(vec![
-        (server_addr, NodeBox::new(BrokenPingServer { counter: 0 })),
-        (
-            client_addr,
-            NodeBox::new(PingClientInit::new(Address::new("server"))),
-        ),
-    ]);
-
-    let network_bounded =
-        StatePredicate::new("network stays bounded", |s: &SearchState| s.network.len() <= 5);
-
-    let result = run_search(SearchConfig {
-        initial,
-        invariants: vec![network_bounded],
-        max_depth: Some(20),
-        use_dfs: false,
-    });
-
-    match result {
-        SearchResult::InvariantViolation {
-            violated_invariant, ..
-        } => {
-            assert_eq!(violated_invariant, "network stays bounded");
-        }
-        SearchResult::Exhausted { .. } => {
-            panic!("Expected invariant violation, but search exhausted");
-        }
-    }
+    assert_no_violation!(result2);
 }

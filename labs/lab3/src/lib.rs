@@ -390,7 +390,7 @@ impl Client for PaxosClient {
     type Command = KvCommand;
     type Result = KvResult;
 
-    fn send_command(&mut self, _cmd: KvCommand) {
+    fn send_command(&mut self, _cmd: KvCommand, _out: &mut Out<Self>) {
         todo!()
     }
 
