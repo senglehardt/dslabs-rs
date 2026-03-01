@@ -164,8 +164,8 @@ impl Node for PingClient {
             TimerMsg::PingTimer(pt) => {
                 if self.pending_ping.as_ref() == Some(&pt.ping) && self.result.is_none() {
                     out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: pt.ping.clone() }));
+                    out.set_timer(TimerMsg::PingTimer(pt), PING_RETRY_MS, PING_RETRY_MS);
                 }
-                out.set_timer(TimerMsg::PingTimer(pt), PING_RETRY_MS, PING_RETRY_MS);
             }
         }
     }
@@ -179,7 +179,8 @@ impl Client for PingClient {
         //todo!()
         //store the ping, send PingRequest, set a retry timer
         self.pending_ping = Some(cmd.clone());
-        out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: cmd }))
+        out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: cmd.clone() }));
+        out.set_timer(TimerMsg::PingTimer(PingTimer { ping: cmd }), PING_RETRY_MS, PING_RETRY_MS);
     }
 
     fn has_result(&self) -> bool {

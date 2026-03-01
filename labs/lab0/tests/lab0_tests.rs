@@ -88,10 +88,21 @@ fn forward_out_ping(inner_out: &mut Out<PingClient>, out: &mut Out<SearchPingCli
 
 /// Issue a Ping command through the student's PingClient by calling `send_command`,
 /// then emitting the initial PingRequest + PingTimer to kick off the protocol.
-fn issue_ping(inner: &mut PingClient, ping: Ping, out: &mut Out<SearchPingClient>) {
+/// Returns `true` if the student's `send_command` produced at least one timer.
+fn issue_ping(inner: &mut PingClient, ping: Ping, out: &mut Out<SearchPingClient>) -> bool {
     let mut inner_out = Out::<PingClient>::new();
     inner.send_command(ping, &mut inner_out);
-    forward_out_ping(&mut inner_out, out);
+    // Drain messages first
+    for env in inner_out.drain_messages() {
+        out.send(env.to, env.msg);
+    }
+    // Drain timers — record whether any were set
+    let timers = inner_out.drain_timers();
+    let has_timer = !timers.is_empty();
+    for env in timers {
+        out.set_timer(env.timer, env.min_ms, env.max_ms);
+    }
+    has_timer
 }
 
 /// A self-driving wrapper around the student's `PingClient` for model checking.
@@ -111,6 +122,8 @@ struct SearchPingClient {
     pub done: bool,
     /// Set to `true` if the student's `on_timer` arms a new timer after `done`.
     pub timer_armed_after_done: bool,
+    /// Set to `true` once `send_command` produces at least one timer output.
+    pub timer_set_in_send_command: bool,
 }
 
 impl SearchPingClient {
@@ -122,6 +135,7 @@ impl SearchPingClient {
             expected,
             done: false,
             timer_armed_after_done: false,
+            timer_set_in_send_command: false,
         }
     }
 }
@@ -137,7 +151,9 @@ impl Node for SearchPingClient {
 
         if !self.remaining.is_empty() {
             let ping = self.remaining[0].clone();
-            issue_ping(&mut self.inner, ping, out);
+            if issue_ping(&mut self.inner, ping, out) {
+                self.timer_set_in_send_command = true;
+            }
         } else {
             self.done = true;
         }
@@ -162,7 +178,9 @@ impl Node for SearchPingClient {
                 self.done = true;
             } else {
                 let ping = self.remaining[0].clone();
-                issue_ping(&mut self.inner, ping, out);
+                if issue_ping(&mut self.inner, ping, out) {
+                    self.timer_set_in_send_command = true;
+                }
             }
         }
     }
@@ -361,11 +379,44 @@ fn test04_ping_search() {
         },
     );
     let result2 = run_search(SearchConfig {
-        initial: make_search_state(pings),
+        initial: make_search_state(pings.clone()),
         invariants: vec![no_timer_armed_after_done],
         max_depth: Some(60),
         use_dfs: false,
         prune: vec![],
     });
     assert_no_violation!(result2);
+
+    // ---- Phase 3: send_command sets a timer -----------------------------------
+    //
+    // SearchPingClient.issue_ping records `timer_set_in_send_command = true` if the
+    // student's send_command produces at least one timer. Without this timer the
+    // retry path is never exercised and the client would stall on a lossy network.
+    let timer_set = checker::StatePredicate::new(
+        "send_command sets a retry timer",
+        |s: &checker::search_state::SearchState| {
+            s.nodes.values().all(|node| {
+                node.as_any()
+                    .downcast_ref::<SearchPingClient>()
+                    // Only check nodes that have already issued at least one ping
+                    // (i.e. init has run and remaining < original count, or done).
+                    // We detect this by checking whether inner.pending_ping was ever
+                    // set: if done==true OR a result has been received, a ping was
+                    // issued and the flag must be true.
+                    .map_or(true, |c| {
+                        let issued_at_least_one = c.done || c.inner.result.is_some()
+                            || c.inner.pending_ping.is_some();
+                        !issued_at_least_one || c.timer_set_in_send_command
+                    })
+            })
+        },
+    );
+    let result3 = run_search(SearchConfig {
+        initial: make_search_state(pings),
+        invariants: vec![timer_set],
+        max_depth: Some(10),
+        use_dfs: false,
+        prune: vec![],
+    });
+    assert_no_violation!(result3);
 }
