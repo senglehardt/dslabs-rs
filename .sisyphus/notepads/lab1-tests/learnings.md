@@ -21,3 +21,22 @@
 7. `test_broken_server_detected` - broken server replies with wrong seq_nums → network growth violation
 8. `test_assert_no_violation_with_ref_impl` - macro test
 9. `test_bfs_catches_forced_violation` - always-false invariant
+
+
+## SearchClient Design (implemented)
+- `SearchClient` wraps `SimpleClient` for BFS model checking
+- Fields: `remaining: Vec<KvCommand>`, `expected_results: Vec<Option<KvResult>>`, `done`, `result_was_wrong`, `timer_armed_after_done`, `timer_set_in_send_command`
+- `result_was_wrong` is set eagerly in `handle()` when a wrong result is received — persists as a BFS state flag
+- `expected_results[0]` is the expected result for the currently-pending command; popped when result arrives
+- `inner.result` and `inner.pending` are cleared after each command to allow next command to start fresh
+- `issue_command()` returns `bool` (whether a timer was set) — mirrors lab0's `issue_ping()`
+
+## 3-Phase Test Structure (test10)
+- **Phase 1**: `results_ok()` — checks `!c.result_was_wrong` at every BFS state
+- **Phase 2**: `no_timer_armed_after_done` — checks `!c.timer_armed_after_done`
+- **Phase 3**: `timer_set_in_send_command` — checks that `send_command` set a timer
+
+## BFS State Invariant Check Timing
+- Invariants run on the BFS state *after* each action completes
+- `inner.result` is cleared in `handle()` before returning — so checking `inner.result` directly in an invariant would see `None`
+- Solution: eagerly record `result_was_wrong = true` during `handle()` so it persists across BFS states

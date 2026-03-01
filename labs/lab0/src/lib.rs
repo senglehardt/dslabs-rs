@@ -188,11 +188,36 @@ impl Client for PingClient {
     }
 
     fn get_result(&mut self) -> Option<Pong> {
+        // Original java instruction was: "Check and wait for response from server"
+        // We don't have to do this because ClientWorker::issue() blocks on a
+        // Condvar until has_result() is true before calling get_result().
+        // See below...
         self.result.clone()
     }
 }
 
+/*
+Let me check how the framework drives the `Client` trait. 
 
+Searched codebase for "Client trait has_result get_result ClientWorker", 15 results
+
+Yes, confirmed. The blocking wait happens entirely inside `ClientWorker` in the framework, not in `get_result`. Here's the flow:
+
+1. `ClientWorker::issue()` calls your `send_command()`, then blocks on a `Condvar::wait_timeout_while` until `result_ready` is true.
+2. The `ClientWorker`'s background event-loop thread delivers incoming messages/timers to your node's `handle()`/`on_timer()`. After every handler call it checks `has_result()` — if `true`, it sets `result_ready = true` and signals the `Condvar`.
+3. `issue()` then unblocks and calls your `get_result()` — at that point the result is **guaranteed to already be set**, so a plain `self.result.clone()` is all that's needed.
+
+This is exactly the same pattern as the Java version, where `getResult()` called `wait()` on a monitor and the message handler called `notifyAll()`. The Rust port just moved that synchronization into `ClientWorker` so the `Client` trait implementation stays simple. 
+
+Read [](file:///home/steve/repos/dslabs-rs/runner/src/client_worker.rs#1-1), lines 1 to 30
+
+The `ClientWorker` module itself documents this in its header comments (lines 8–14) — the blocking/waiting responsibility was explicitly moved out of `get_result()` and into `ClientWorker::issue()` + a `Condvar`. Your `get_result()` comment can be completed as:
+
+```rust
+// We don't have to do this because ClientWorker::issue() blocks on a
+// Condvar until has_result() is true before calling get_result().
+```
+*/
 /*
 PingClient::send_command()  — store the ping, send PingRequest, set a retry timer
 PingClient::handle()        — on PongReply, store the result
