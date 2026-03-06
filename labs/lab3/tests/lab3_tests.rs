@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
 use checker::{assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
-use framework::Address;
-use lab3::{AMOCommand, Msg, PaxosClient, PaxosLogSlotStatus, PaxosServer};
+use framework::{Address, Client, Node, Out};
+use lab3::{AMOCommand, Msg, PaxosClient, PaxosLogSlotStatus, PaxosServer, TimerMsg};
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
 
@@ -102,8 +102,8 @@ fn send_and_await(
     }
 }
 
-/// Build a `SearchState` with `n_servers` PaxosServers + `n_clients` PaxosClients
-/// (clients use simple sequential address names).
+/// Build a `SearchState` with `n_servers` PaxosServers + `n_clients` SearchPaxosClients.
+/// Each client is given a default Put+Get workload.
 fn make_search_state(n_servers: usize, n_clients: usize) -> SearchState {
     let servers: Vec<Address> = (1..=n_servers).map(server_addr).collect();
     let mut nodes: Vec<(Address, NodeBox)> = servers
@@ -115,14 +115,180 @@ fn make_search_state(n_servers: usize, n_clients: usize) -> SearchState {
             )
         })
         .collect();
+    let workload = vec![
+        (KvCommand::Put { key: "key1".into(), value: "val1".into() }, Some(KvResult::Ok)),
+        (KvCommand::Get { key: "key1".into() }, Some(KvResult::Value(Some("val1".into())))),
+    ];
     for i in 1..=n_clients {
         let addr = client_addr(i);
         nodes.push((
             addr.clone(),
-            NodeBox::new(PaxosClient::new(addr, servers.clone())),
+            NodeBox::new(SearchPaxosClient::new(addr, servers.clone(), workload.clone())),
         ));
     }
     SearchState::new(nodes)
+}
+
+// ---------------------------------------------------------------------------
+// SearchPaxosClient — self-driving PaxosClient wrapper for BFS model checking
+// ---------------------------------------------------------------------------
+
+/// Forward messages and timers from an `Out<PaxosClient>` into an `Out<SearchPaxosClient>`.
+fn forward_paxos_out(inner_out: &mut Out<PaxosClient>, out: &mut Out<SearchPaxosClient>) {
+    for env in inner_out.drain_messages() {
+        out.send(env.to, env.msg);
+    }
+    for env in inner_out.drain_timers() {
+        out.set_timer(env.timer, env.min_ms, env.max_ms);
+    }
+}
+
+/// A self-driving wrapper around the student's `PaxosClient` for model checking.
+///
+/// Drives the student's PaxosClient through a sequence of KvCommands.
+/// On init, issues the first command. When a result is received, advances
+/// to the next command. Sets `result_was_wrong` flag (never panics) so the
+/// `results_ok()` predicate can detect violations in BFS.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchPaxosClient {
+    inner: PaxosClient,
+    remaining: Vec<KvCommand>,
+    /// Expected result for each command; `None` = skip check.
+    expected: Vec<Option<KvResult>>,
+    pub done: bool,
+    /// Set to `true` if a received result didn't match the expected value.
+    pub result_was_wrong: bool,
+}
+
+impl SearchPaxosClient {
+    fn new(
+        address: Address,
+        servers: Vec<Address>,
+        workload: Vec<(KvCommand, Option<KvResult>)>,
+    ) -> Self {
+        let (cmds, expected): (Vec<_>, Vec<_>) = workload.into_iter().unzip();
+        SearchPaxosClient {
+            inner: PaxosClient::new(address, servers),
+            remaining: cmds,
+            expected,
+            done: false,
+            result_was_wrong: false,
+        }
+    }
+}
+
+impl Node for SearchPaxosClient {
+    type Msg = Msg;
+    type Timer = TimerMsg;
+
+    fn init(&mut self, out: &mut Out<Self>) {
+        let mut inner_out = Out::<PaxosClient>::new();
+        self.inner.init(&mut inner_out);
+        forward_paxos_out(&mut inner_out, out);
+
+        if !self.remaining.is_empty() {
+            let cmd = self.remaining[0].clone();
+            let mut inner_out2 = Out::<PaxosClient>::new();
+            self.inner.send_command(cmd, &mut inner_out2);
+            forward_paxos_out(&mut inner_out2, out);
+        } else {
+            self.done = true;
+        }
+    }
+
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
+        let mut inner_out = Out::<PaxosClient>::new();
+        self.inner.handle(msg, from, &mut inner_out);
+        forward_paxos_out(&mut inner_out, out);
+
+        if self.inner.has_result() {
+            if let Some(result) = self.inner.get_result() {
+                // Check against expected, set flag if wrong.
+                if let Some(expected_opt) = self.expected.first() {
+                    if let Some(expected) = expected_opt {
+                        if &result != expected {
+                            self.result_was_wrong = true;
+                        }
+                    }
+                }
+                // Consume the result from inner client.
+                self.inner.result = None;
+                self.inner.pending = None;
+                // Advance to next command.
+                if !self.remaining.is_empty() {
+                    self.remaining.remove(0);
+                    self.expected.remove(0);
+                }
+                if self.remaining.is_empty() {
+                    self.done = true;
+                } else {
+                    let cmd = self.remaining[0].clone();
+                    let mut inner_out2 = Out::<PaxosClient>::new();
+                    self.inner.send_command(cmd, &mut inner_out2);
+                    forward_paxos_out(&mut inner_out2, out);
+                }
+            }
+        }
+    }
+
+    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        let mut inner_out = Out::<PaxosClient>::new();
+        self.inner.on_timer(timer, &mut inner_out);
+        forward_paxos_out(&mut inner_out, out);
+    }
+}
+
+/// Invariant: every received result matches the expected value.
+/// Recorded eagerly in `handle()` so the flag persists across BFS states.
+fn results_ok() -> StatePredicate<SearchState> {
+    StatePredicate::new("results ok", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchPaxosClient>()
+                .map_or(true, |c| !c.result_was_wrong)
+        })
+    })
+}
+
+/// Goal predicate: all SearchPaxosClients have finished their command sequence.
+fn clients_not_yet_done() -> StatePredicate<SearchState> {
+    StatePredicate::new("clients not yet done", |s: &SearchState| {
+        !s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchPaxosClient>()
+                .map_or(true, |c| c.done)
+        })
+    })
+}
+
+/// Check liveness: BFS must reach a state where all clients are done.
+/// Panics if the state space is exhausted without any client finishing.
+macro_rules! assert_goal_found {
+    ($result:expr) => {
+        match $result {
+            checker::search::SearchResult::InvariantViolation {
+                ref violated_invariant,
+                ..
+            } if violated_invariant == "clients not yet done" => {}
+            checker::search::SearchResult::Exhausted { .. } => {
+                panic!("Liveness check failed: state space exhausted but no client ever finished.");
+            }
+            checker::search::SearchResult::InvariantViolation {
+                violated_invariant,
+                trace,
+            } => {
+                let mut msg = format!(
+                    "Unexpected invariant violation: {}\nTrace ({} steps):\n",
+                    violated_invariant,
+                    trace.len()
+                );
+                for (i, (step, _state)) in trace.iter().enumerate() {
+                    msg.push_str(&format!("  Step {}: {:?}\n", i, step));
+                }
+                panic!("{}", msg);
+            }
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,12 +1334,22 @@ fn test19_repartition_full_throughput() {
 fn test20_basic_search() {
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 1),
-        invariants: vec![logs_consistent(), markers_valid()],
+        invariants: vec![logs_consistent(), markers_valid(), results_ok()],
         max_depth: Some(12),
         use_dfs: false,
         prune: vec![],
     });
     assert_no_violation!(result);
+
+    // Liveness: verify all clients can finish within the search depth.
+    let liveness = run_search(SearchConfig {
+        initial: make_search_state(3, 1),
+        invariants: vec![clients_not_yet_done()],
+        max_depth: Some(12),
+        use_dfs: false,
+        prune: vec![],
+    });
+    assert_goal_found!(liveness);
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,12 +1402,22 @@ fn test21_no_progress_in_minority_search() {
 fn test22_two_clients_search() {
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 2),
-        invariants: vec![logs_consistent(), markers_valid()],
+        invariants: vec![logs_consistent(), markers_valid(), results_ok()],
         max_depth: Some(14),
         use_dfs: false,
         prune: vec![],
     });
     assert_no_violation!(result);
+
+    // Liveness: verify all clients can finish within the search depth.
+    let liveness = run_search(SearchConfig {
+        initial: make_search_state(3, 2),
+        invariants: vec![clients_not_yet_done()],
+        max_depth: Some(14),
+        use_dfs: false,
+        prune: vec![],
+    });
+    assert_goal_found!(liveness);
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,7 +1466,7 @@ fn test24_logs_with_holes_search() {
 fn test25_three_server_random_search() {
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 2),
-        invariants: vec![logs_consistent()],
+        invariants: vec![logs_consistent(), results_ok()],
         max_depth: Some(1000),
         use_dfs: true,
         prune: vec![],
@@ -1297,7 +1483,7 @@ fn test25_three_server_random_search() {
 fn test26_five_server_random_search() {
     let result = run_search(SearchConfig {
         initial: make_search_state(5, 2),
-        invariants: vec![logs_consistent()],
+        invariants: vec![logs_consistent(), results_ok()],
         max_depth: Some(1000),
         use_dfs: true,
         prune: vec![],

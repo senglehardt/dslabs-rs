@@ -1,6 +1,18 @@
 //! Lab 1: Client-Server Key-Value Store with At-Most-Once Semantics.
 //!
-//! Students implement `SimpleServer` and `SimpleClient` by filling in the `todo!()` stubs.
+//! Students implement three components by filling in the `todo!()` stubs:
+//!
+//! **Part 1 — KVStore:** Implement `KVStore::execute()`. Handle `Get`, `Put`,
+//! and `Append` commands against an in-memory map.
+//!
+//! **Part 2 — At-Least-Once:** Implement `SimpleClient::send_command()`,
+//! `SimpleClient::handle()`, and `SimpleClient::on_timer()`, plus
+//! `SimpleServer::handle()`. The client retries on timeout; the server
+//! replies to every request (commands may execute more than once).
+//!
+//! **Part 3 — At-Most-Once:** Implement `AMOApplication::execute()` and
+//! `AMOApplication::already_executed()`. The server uses `AMOApplication`
+//! to deduplicate retried requests, guaranteeing exactly-once execution.
 
 use std::collections::BTreeMap;
 
@@ -29,20 +41,21 @@ impl KVStore {
     pub fn execute(&mut self, cmd: KvCommand) -> KvResult {
         match cmd {
             KvCommand::Get { key } => {
-                let value = self.store.get(&key).cloned();
-                KvResult::Value(value)
+                // TODO: return KvResult::Value(Some(value)) if the key exists,
+                // or KvResult::Value(None) if it does not.
+                todo!()
             }
             KvCommand::Put { key, value } => {
-                self.store.insert(key, value);
-                KvResult::Ok
+                // TODO: insert the key-value pair and return KvResult::Ok.
+                todo!()
             }
             KvCommand::Append { key, value } => {
-                let entry = self.store.entry(key).or_default();
-                entry.push_str(&value);
-                KvResult::Ok
+                // TODO: append `value` to the existing value for `key`
+                // (or set it if missing) and return KvResult::Ok.
+                todo!()
             }
         }
-    }
+}
 }
 
 impl Default for KVStore {
@@ -63,6 +76,7 @@ pub struct AMOCommand {
     pub seq_num: u64,
     pub command: KvCommand,
 }
+// See README.md for Why AMOCommand is not wrapping Request and Reply like in the Java implementation
 impl Message for AMOCommand {}
 
 /// At-most-once result wrapper.
@@ -95,34 +109,18 @@ impl AMOApplication {
 
     /// Execute the command with at-most-once deduplication.
     pub fn execute(&mut self, cmd: AMOCommand) -> AMOResult {
-        // If already executed (same seq_num for this client), return cached result.
-        if let Some(cached) = self.last_results.get(&cmd.client)
-            && cached.seq_num >= cmd.seq_num
-        {
-            return cached.clone();
-        }
-
-        // Execute the underlying command.
-        let result = self.app.execute(cmd.command.clone());
-        let amo_result = AMOResult {
-            seq_num: cmd.seq_num,
-            result,
-        };
-
-        // Cache and return.
-        self.last_results
-            .insert(cmd.client.clone(), amo_result.clone());
-        amo_result
+        // TODO: If this command has already been executed (same client + seq_num),
+        // return the cached result without re-executing.
+        // Otherwise, execute it via self.app, cache the result, and return it.
+        todo!()
     }
 
     /// Returns `true` if a command with this seq_num (or higher) has already
     /// been executed for the given client.
     pub fn already_executed(&self, cmd: &AMOCommand) -> bool {
-        if let Some(cached) = self.last_results.get(&cmd.client) {
-            cached.seq_num >= cmd.seq_num
-        } else {
-            false
-        }
+        // TODO: check self.last_results to see if this client's cached seq_num
+        // is >= cmd.seq_num.
+        todo!()
     }
 }
 
@@ -286,6 +284,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires student implementation"]
     fn kvstore_put_and_get() {
         let mut store = KVStore::new();
         assert_eq!(
@@ -302,6 +301,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires student implementation"]
     fn kvstore_get_missing_key() {
         let mut store = KVStore::new();
         assert_eq!(
@@ -313,6 +313,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires student implementation"]
     fn kvstore_append_to_existing() {
         let mut store = KVStore::new();
         store.execute(KvCommand::Put {
@@ -330,6 +331,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires student implementation"]
     fn kvstore_append_to_new_key() {
         let mut store = KVStore::new();
         store.execute(KvCommand::Append {
@@ -343,6 +345,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires student implementation"]
     fn amo_deduplication() {
         let mut amo = AMOApplication::new(KVStore::new());
         let client = Address::new("client1");
@@ -363,6 +366,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires student implementation"]
     fn amo_increments_seq_num() {
         let mut amo = AMOApplication::new(KVStore::new());
         let client = Address::new("client1");
