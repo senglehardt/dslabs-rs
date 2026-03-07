@@ -25,8 +25,8 @@ cargo test -p lab0
 
 # Run a single lab tests, with ignored tests (student tests are ignored unless you're explicit)
 cargo test -p lab0 -- --include-ignored
+## These are equivalent
 cargo test -p lab1 -- --include-ignored
-cargo test -p lab0 --test lab0_tests -- --include-ignored
 cargo test -p lab1 --test lab1_tests -- --include-ignored
 ```
 

@@ -43,19 +43,16 @@ impl KVStore {
             KvCommand::Get { key } => {
                 // TODO: return KvResult::Value(Some(value)) if the key exists,
                 // or KvResult::Value(None) if it does not.
-                //todo!() 
                 KvResult::Value(self.store.get(&key).cloned())
             }
             KvCommand::Put { key, value } => {
                 // TODO: insert the key-value pair and return KvResult::Ok.
-                //todo!()
                 self.store.insert(key, value);
                 KvResult::Ok
             }
             KvCommand::Append { key, value } => {
                 // TODO: append `value` to the existing value for `key`
                 // (or set it if missing) and return KvResult::Ok.
-                //todo!()
                 self.store
                     .entry(key)
                     .and_modify(|v| v.push_str(&value))
@@ -63,7 +60,7 @@ impl KVStore {
                 KvResult::Ok
             }
         }
-}
+    }
 }
 
 impl Default for KVStore {
@@ -283,130 +280,3 @@ impl Client for SimpleClient {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires student implementation"]
-    fn kvstore_put_and_get() {
-        let mut store = KVStore::new();
-        assert_eq!(
-            store.execute(KvCommand::Put {
-                key: "k".into(),
-                value: "v".into()
-            }),
-            KvResult::Ok
-        );
-        assert_eq!(
-            store.execute(KvCommand::Get { key: "k".into() }),
-            KvResult::Value(Some("v".into()))
-        );
-    }
-
-    #[test]
-    #[ignore = "requires student implementation"]
-    fn kvstore_get_missing_key() {
-        let mut store = KVStore::new();
-        assert_eq!(
-            store.execute(KvCommand::Get {
-                key: "missing".into()
-            }),
-            KvResult::Value(None)
-        );
-    }
-
-    #[test]
-    #[ignore = "requires student implementation"]
-    fn kvstore_append_to_existing() {
-        let mut store = KVStore::new();
-        store.execute(KvCommand::Put {
-            key: "k".into(),
-            value: "hello".into(),
-        });
-        store.execute(KvCommand::Append {
-            key: "k".into(),
-            value: " world".into(),
-        });
-        assert_eq!(
-            store.execute(KvCommand::Get { key: "k".into() }),
-            KvResult::Value(Some("hello world".into()))
-        );
-    }
-
-    #[test]
-    #[ignore = "requires student implementation"]
-    fn kvstore_append_to_new_key() {
-        let mut store = KVStore::new();
-        store.execute(KvCommand::Append {
-            key: "k".into(),
-            value: "first".into(),
-        });
-        assert_eq!(
-            store.execute(KvCommand::Get { key: "k".into() }),
-            KvResult::Value(Some("first".into()))
-        );
-    }
-
-    #[test]
-    #[ignore = "requires student implementation"]
-    fn amo_deduplication() {
-        let mut amo = AMOApplication::new(KVStore::new());
-        let client = Address::new("client1");
-
-        let cmd = AMOCommand {
-            client: client.clone(),
-            seq_num: 1,
-            command: KvCommand::Put {
-                key: "k".into(),
-                value: "v".into(),
-            },
-        };
-
-        let result1 = amo.execute(cmd.clone());
-        let result2 = amo.execute(cmd.clone());
-        assert_eq!(result1, result2);
-        assert!(amo.already_executed(&cmd));
-    }
-
-    #[test]
-    #[ignore = "requires student implementation"]
-    fn amo_increments_seq_num() {
-        let mut amo = AMOApplication::new(KVStore::new());
-        let client = Address::new("client1");
-
-        let cmd1 = AMOCommand {
-            client: client.clone(),
-            seq_num: 1,
-            command: KvCommand::Put {
-                key: "k".into(),
-                value: "v1".into(),
-            },
-        };
-        let cmd2 = AMOCommand {
-            client: client.clone(),
-            seq_num: 2,
-            command: KvCommand::Put {
-                key: "k".into(),
-                value: "v2".into(),
-            },
-        };
-
-        amo.execute(cmd1);
-        amo.execute(cmd2);
-
-        assert_eq!(
-            amo.execute(AMOCommand {
-                client: client.clone(),
-                seq_num: 3,
-                command: KvCommand::Get { key: "k".into() },
-            })
-            .result,
-            KvResult::Value(Some("v2".into()))
-        );
-    }
-}

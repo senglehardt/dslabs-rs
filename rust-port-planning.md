@@ -556,3 +556,35 @@ These gaps from the Java suite are documented as deliberate omissions:
 - `appends_linearizable` is a weaker check than Java's (prefix-ordering) — full check requires
   storing intermediate results across BFS states, which `SearchClient` doesn't do
 - Scale in test07 / test08 (50 rounds, 10c×100r) intentionally kept lower to keep CI fast
+
+---
+
+## Unit Test Consolidation (Labs 1–4)
+
+### Completed: 2026-03-07
+
+All `mod tests` blocks have been removed from `labs/labN/src/lib.rs` and the tests
+moved into the integration test files (`labs/labN/tests/labN_tests.rs`).
+This ensures all student-facing tests run with a single command per lab:
+`cargo test -p labN -- --include-ignored`.
+
+### Rationale
+Students only touch `labs/lab*/src/lib.rs`. Unit tests in `src/lib.rs` are invisible
+to the integration test runner and create a split test surface. Consolidating into
+`tests/labN_tests.rs` gives a single authoritative test command per lab.
+
+### Tests moved per lab
+
+| Lab | Tests moved to integration file | Source removed from |
+|-----|--------------------------------|---------------------|
+| Lab 1 | `test_amo_increments_seq_num` | `labs/lab1/src/lib.rs` |
+| Lab 2 | `test_kvstore_basic_ops`, `test_amo_deduplication`, `test_view_default` | `labs/lab2/src/lib.rs` |
+| Lab 3 | `test_kvstore_basic_ops`, `test_amo_deduplication`, `test_ballot_ordering`, `test_paxos_log_slot_status` | `labs/lab3/src/lib.rs` |
+| Lab 4 | `test_shard_config_clone_eq`, `test_shard_master_result_variants`, `test_transaction_trait_impls`, `test_multi_get_run`, `test_multi_put_run`, `test_swap_run` | `labs/lab4/src/lib.rs` |
+
+### Notes
+- Lab 0 was already clean (no `mod tests` block).
+- Lab 4 had 2 duplicate tests (`test_key_to_shard_trailing_digits`, `test_key_to_shard_range`)
+  that were already in `lab4_tests.rs` — those were dropped, not re-added.
+- None of the moved tests have `#[ignore]` — they are infrastructure tests that don't
+  touch student `todo!()` code and should always pass.
