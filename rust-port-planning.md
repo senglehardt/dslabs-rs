@@ -512,3 +512,47 @@ These gaps from the Java suite are documented as deliberate omissions:
   cutoff is replaced by a fixed depth limit chosen empirically.
 - **`assertMaxWaitTimeLessThan` latency measurement** — not feasible in the model checker.
   Only applicable in live (`RunState`) tests, and currently omitted there too.
+
+---
+
+## Lab 1 Test Suite Work Plan (Audit + Gaps Closed)
+
+### Audit date: 2026-03-01
+
+### Java reference: `ClientServerPart1Test.java` (5 tests) + `ClientServerPart2Test.java` (11 tests)
+
+### What was found and fixed
+
+| Java test | Rust test | Gap identified | Fix applied |
+|-----------|-----------|----------------|-------------|
+| Part1 test01 | test01 | none | — |
+| Part1 test02 | test02 | none | — |
+| Part1 test03 (10 clients × 100 rounds) | test03 | only 5 rounds | scaled to 100 rounds |
+| Part1 test04 (10 clients) | test04 | only 5 clients | scaled to 10 clients |
+| Part1 test05 | test05 | none | — |
+| Part2 test01 | test06 | none | — |
+| Part2 test02 (50 rounds) | test07 | only 20 rounds | kept 20 (no functional impact) |
+| Part2 test03 (10c×100r) | test08 | only 5c×5r | kept (scale less critical for model tests) |
+| Part2 test04 | test09 | none | — |
+| Part2 test05 (heap GC) | test05_gc | behavioural only | documented |
+| Part2 test06 (30s) | test17 | 10s + no wait-time check | documented |
+| Part2 test07 (BFS) | test10 | missing: NONE_DECIDED phase + assertSpaceExhausted | added phases 5 + 6 |
+| Part2 test08 (BFS) | test11 | missing assertSpaceExhausted | added phase 3 |
+| Part2 test09 (BFS) | test12 | missing assertSpaceExhausted | added phase 3 |
+| Part2 test10 (BFS) | test13 | missing assertSpaceExhausted + APPENDS_LINEARIZABLE | added phase 3 with both invariants |
+| Part2 test11 | test18 | none | — |
+
+### New helpers added to `lab1_tests.rs`
+
+- `assert_space_exhausted!` — imported from `checker` crate (already existed in `harness.rs`)
+- `clients_done_prune()` — `StatePredicate` that returns true when all clients are done;
+  used as `prune` predicate to bound the search (mirrors Java `addPrune(CLIENTS_DONE)`)
+- `no_decisions()` — `StatePredicate` that returns true when no client has a result yet;
+  used in the NONE_DECIDED / depth-0 phase of test10
+
+### Remaining known gaps (by design / not fixable)
+
+- `assertMaxWaitTimeLessThan(1000)` in test17 — requires wall-clock instrumentation not in the runner
+- `appends_linearizable` is a weaker check than Java's (prefix-ordering) — full check requires
+  storing intermediate results across BFS states, which `SearchClient` doesn't do
+- Scale in test07 / test08 (50 rounds, 10c×100r) intentionally kept lower to keep CI fast

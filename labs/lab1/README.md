@@ -23,6 +23,7 @@ pub struct KVStore {
     store: BTreeMap<String, String>,
 }
 ```
+![alt text](image.png)
 
 Handle three command variants:
 

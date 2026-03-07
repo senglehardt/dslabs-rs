@@ -43,16 +43,24 @@ impl KVStore {
             KvCommand::Get { key } => {
                 // TODO: return KvResult::Value(Some(value)) if the key exists,
                 // or KvResult::Value(None) if it does not.
-                todo!()
+                //todo!() 
+                KvResult::Value(self.store.get(&key).cloned())
             }
             KvCommand::Put { key, value } => {
                 // TODO: insert the key-value pair and return KvResult::Ok.
-                todo!()
+                //todo!()
+                self.store.insert(key, value);
+                KvResult::Ok
             }
             KvCommand::Append { key, value } => {
                 // TODO: append `value` to the existing value for `key`
                 // (or set it if missing) and return KvResult::Ok.
-                todo!()
+                //todo!()
+                self.store
+                    .entry(key)
+                    .and_modify(|v| v.push_str(&value))
+                    .or_insert(value);
+                KvResult::Ok
             }
         }
 }
