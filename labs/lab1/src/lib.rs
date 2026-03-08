@@ -117,7 +117,13 @@ impl AMOApplication {
         // TODO: If this command has already been executed (same client + seq_num),
         // return the cached result without re-executing.
         // Otherwise, execute it via self.app, cache the result, and return it.
-        todo!()
+        if let Some(cached) = self.last_results.get(&cmd.client).filter(|r| r.seq_num >= cmd.seq_num) {
+            cached.clone()
+        } else {
+            let result = AMOResult { seq_num: cmd.seq_num, result: self.app.execute(cmd.command) };
+            self.last_results.insert(cmd.client, result.clone());
+            result
+        }
     }
 
     /// Returns `true` if a command with this seq_num (or higher) has already
@@ -125,7 +131,9 @@ impl AMOApplication {
     pub fn already_executed(&self, cmd: &AMOCommand) -> bool {
         // TODO: check self.last_results to see if this client's cached seq_num
         // is >= cmd.seq_num.
-        todo!()
+        self.last_results
+            .get(&cmd.client)
+            .map_or(false, |x| x.seq_num >= cmd.seq_num)
     }
 }
 
@@ -194,10 +202,11 @@ impl Node for SimpleServer {
         // No initialization necessary.
     }
 
-    fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
         match msg {
-            Msg::Request(_req) => {
-                todo!()
+            Msg::Request(req) => {
+                let result = self.app.execute(req.command);
+                out.send(from, Msg::Reply(Reply { result }));
             }
             Msg::Reply(_) => {
                 // Server does not handle Reply messages.
@@ -245,8 +254,12 @@ impl Node for SimpleClient {
 
     fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
         match msg {
-            Msg::Reply(_reply) => {
-                todo!()
+            Msg::Reply(reply) => {
+                if reply.result.seq_num == self.seq_num {
+                    self.result = Some(reply.result);
+                    self.pending = None;
+                    self.seq_num += 1;
+                }
             }
             Msg::Request(_) => {
                 // Client does not handle Request messages.
@@ -254,10 +267,14 @@ impl Node for SimpleClient {
         }
     }
 
-    fn on_timer(&mut self, _timer: TimerMsg, _out: &mut Out<Self>) {
-        match _timer {
-            TimerMsg::ClientTimer(_ct) => {
-                todo!()
+    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        match timer {
+            TimerMsg::ClientTimer(ct) => {
+                if ct.seq_num == self.seq_num && self.result.is_none() {
+                    let cmd = self.pending.clone().expect("pending should be set when timer fires");
+                    out.send(self.server.clone(), Msg::Request(Request { command: cmd }));
+                    out.set_timer(TimerMsg::ClientTimer(ct), CLIENT_RETRY_MS, CLIENT_RETRY_MS);
+                }
             }
         }
     }
@@ -267,8 +284,12 @@ impl Client for SimpleClient {
     type Command = KvCommand;
     type Result = KvResult;
 
-    fn send_command(&mut self, _cmd: KvCommand, _out: &mut Out<Self>) {
-        todo!()
+    fn send_command(&mut self, cmd: KvCommand, out: &mut Out<Self>) {
+        let command = AMOCommand { client: self.address.clone(), seq_num: self.seq_num, command: cmd };
+        self.pending = Some(command.clone());
+        out.send(self.server.clone(), Msg::Request(Request { command }));
+        let timer = TimerMsg::ClientTimer(ClientTimer { seq_num: self.seq_num });
+        out.set_timer(timer, CLIENT_RETRY_MS, CLIENT_RETRY_MS);
     }
 
     fn has_result(&self) -> bool {
@@ -279,4 +300,3 @@ impl Client for SimpleClient {
         self.result.clone().map(|r| r.result)
     }
 }
-
