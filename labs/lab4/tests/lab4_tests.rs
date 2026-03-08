@@ -1353,3 +1353,111 @@ fn test_tx_12_multi_server_random_search() {
     let _ = (sm_addrs, group1, group2);
     panic!("test_tx_12: requires student implementation");
 }
+
+// ---------------------------------------------------------------------------
+// Infrastructure unit tests (no student todo!() required)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_shard_config_clone_eq() {
+    let c1 = ShardConfig {
+        config_num: 0,
+        group_info: BTreeMap::new(),
+    };
+    let c2 = c1.clone();
+    assert_eq!(c1, c2);
+}
+
+#[test]
+fn test_shard_master_result_variants() {
+    let _ = ShardMasterResult::Ok;
+    let _ = ShardMasterResult::Error;
+    let _ = ShardMasterResult::Config(ShardConfig {
+        config_num: 0,
+        group_info: BTreeMap::new(),
+    });
+}
+
+#[test]
+fn test_transaction_trait_impls() {
+    use lab4::Transaction;
+    let mg = MultiGet {
+        keys: ["a".to_string(), "b".to_string()].into_iter().collect(),
+    };
+    assert_eq!(mg.read_set().len(), 2);
+    assert!(mg.write_set().is_empty());
+    assert!(mg.read_only());
+
+    let mp = MultiPut {
+        values: [("a".to_string(), "1".to_string())].into_iter().collect(),
+    };
+    assert!(mp.read_set().is_empty());
+    assert_eq!(mp.write_set().len(), 1);
+    assert!(!mp.read_only());
+
+    let sw = Swap {
+        key1: "a".to_string(),
+        key2: "b".to_string(),
+    };
+    assert_eq!(sw.read_set().len(), 2);
+    assert_eq!(sw.write_set().len(), 2);
+    assert_eq!(sw.key_set().len(), 2);
+    assert!(!sw.read_only());
+}
+
+#[test]
+fn test_multi_get_run() {
+    use lab4::Transaction;
+    let mg = MultiGet {
+        keys: ["a".to_string(), "b".to_string()].into_iter().collect(),
+    };
+    let mut db: BTreeMap<String, Option<String>> = BTreeMap::new();
+    db.insert("a".to_string(), Some("val_a".to_string()));
+    match mg.run(&mut db) {
+        TransactionResult::MultiGet(result) => {
+            assert_eq!(result.values.get("a"), Some(&Some("val_a".to_string())));
+            assert_eq!(result.values.get("b"), Some(&None));
+        }
+        _ => panic!("Expected MultiGet result"),
+    }
+}
+
+#[test]
+fn test_multi_put_run() {
+    use lab4::Transaction;
+    let mp = MultiPut {
+        values: [
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let mut db: BTreeMap<String, Option<String>> = BTreeMap::new();
+    match mp.run(&mut db) {
+        TransactionResult::MultiPutOk => {
+            assert_eq!(db.get("a"), Some(&Some("1".to_string())));
+            assert_eq!(db.get("b"), Some(&Some("2".to_string())));
+        }
+        _ => panic!("Expected MultiPutOk result"),
+    }
+}
+
+#[test]
+fn test_swap_run() {
+    use lab4::Transaction;
+    let sw = Swap {
+        key1: "a".to_string(),
+        key2: "b".to_string(),
+    };
+    let mut db: BTreeMap<String, Option<String>> = BTreeMap::new();
+    db.insert("a".to_string(), Some("1".to_string()));
+    db.insert("b".to_string(), Some("2".to_string()));
+    match sw.run(&mut db) {
+        TransactionResult::SwapOk => {
+            assert_eq!(db.get("a"), Some(&Some("2".to_string())));
+            assert_eq!(db.get("b"), Some(&Some("1".to_string())));
+        }
+        _ => panic!("Expected SwapOk result"),
+    }
+}

@@ -32,15 +32,48 @@ Handle three command variants:
 | `KvCommand::Put { key, value }` | Insert/overwrite `key → value` | `KvResult::Ok` |
 | `KvCommand::Append { key, value }` | Append `value` to existing entry, or set it if missing | `KvResult::Ok` |
 
-### Part 2 — At-Least-Once (~40 lines)
+### Part 2 — `SimpleClient` and `SimpleServer` (~40 lines)
 
-**`SimpleClient`**: The client tracks a pending `AMOCommand`, a `seq_num`, and a `result`.
+#### `SimpleClient`
 
-- `send_command(cmd, out)`: Build an `AMOCommand` with `client: self.address`, `seq_num: self.seq_num`, `command: cmd`. Store it as `self.pending`. Send a `Msg::Request(Request { command })` to the server. Set a `ClientTimer { seq_num: self.seq_num }` with `CLIENT_RETRY_MS`.
-- `handle(msg, ...)`: On `Msg::Reply(reply)`, check that `reply.result.seq_num == self.seq_num`. If so, store the result.
-- `on_timer(timer, out)`: On `ClientTimer { seq_num }`, if `seq_num == self.seq_num` and no result yet, resend the request and reset the timer.
+```rust
+pub struct SimpleClient {
+    pub address: Address,
+    pub server: Address,
+    pub pending: Option<AMOCommand>,
+    pub result: Option<AMOResult>,
+    pub seq_num: u64,
+}
+```
 
-**`SimpleServer::handle`**: On `Msg::Request(req)`, execute via `self.app.execute(req.command)` and send back `Msg::Reply(Reply { result })`.
+**`init`**: No initialization necessary — the client starts idle.
+
+**`send_command`**: Build an `AMOCommand { client: self.address, seq_num: self.seq_num, command: cmd }`. Store it as `self.pending`. Send `Msg::Request(Request { command })` to `self.server`. Set a `ClientTimer { seq_num: self.seq_num }` timer with `CLIENT_RETRY_MS`.
+
+**`handle`**:
+- `Msg::Reply(reply)`: If `reply.result.seq_num == self.seq_num`, store `reply.result` in `self.result`.
+- `Msg::Request(_)`: The client never receives `Request` — ignore.
+
+**`on_timer`** (`ClientTimer { seq_num }`): If `seq_num == self.seq_num` and `self.result` is still `None`, resend `Msg::Request(Request { command: self.pending.clone().unwrap() })` to `self.server` and reset the timer with `CLIENT_RETRY_MS`.
+
+> **⚠️ Stale timer rule**: Always check that the timer's `seq_num` matches `self.seq_num` before acting. A `ClientTimer` left over from a previous command will fire after the new command is issued — ignore it.
+
+#### `SimpleServer`
+
+```rust
+pub struct SimpleServer {
+    pub address: Address,
+    pub app: AMOApplication,
+}
+```
+
+**`init`**: No initialization necessary — the server starts ready to handle requests.
+
+**`handle`**:
+- `Msg::Request(req)`: Execute `self.app.execute(req.command)` and send `Msg::Reply(Reply { result })` back to `from`.
+- `Msg::Reply(_)`: The server never receives `Reply` — ignore.
+
+**`on_timer`**: The server has no timers.
 
 ### Part 3 — `AMOApplication` (~15 lines)
 
@@ -51,10 +84,11 @@ pub struct AMOApplication {
 }
 ```
 
-- `execute(cmd: AMOCommand) -> AMOResult`: If `last_results` already has a cached result for `cmd.client` with `seq_num >= cmd.seq_num`, return it. Otherwise, execute via `self.app.execute(cmd.command)`, cache the result under `cmd.client`, and return it.
-- `already_executed(cmd: &AMOCommand) -> bool`: Return `true` if `last_results[cmd.client].seq_num >= cmd.seq_num`.
+**`execute(cmd: AMOCommand) -> AMOResult`**: If `last_results` already has a cached result for `cmd.client` with `seq_num >= cmd.seq_num`, return it. Otherwise, execute via `self.app.execute(cmd.command)`, wrap the result in `AMOResult { seq_num: cmd.seq_num, result }`, cache it under `cmd.client`, and return it.
 
-After Part 3, `SimpleServer` should use `self.app.execute(req.command)` — the `AMOApplication` transparently handles deduplication without the server needing to know.
+**`already_executed(cmd: &AMOCommand) -> bool`**: Return `true` if `last_results[cmd.client].seq_num >= cmd.seq_num`.
+
+After Part 3, `SimpleServer` calls `self.app.execute(req.command)` on its `AMOApplication` — the deduplication is fully transparent to the server.
 
 ## Key Types
 
@@ -79,6 +113,32 @@ pub struct Reply   { pub result: AMOResult  }
 pub struct ClientTimer { pub seq_num: u64 }
 
 pub const CLIENT_RETRY_MS: u64 = 100;
+```
+
+## Protocol Overview
+
+### Happy path (reliable network)
+
+```
+Client → Request(cmd) → Server
+Server → Reply(result) → Client
+```
+
+### Retry path (dropped request)
+
+```
+Client → Request(cmd) → Server   [dropped]
+ClientTimer fires
+Client → Request(cmd) → Server   [delivered]
+Server → Reply(result) → Client
+```
+
+### Deduplication path (duplicate delivery)
+
+```
+Client → Request(seq_num=5) → Server   [executed, result cached]
+Client → Request(seq_num=5) → Server   [duplicate — AMOApp returns cached result]
+Server → Reply(result) → Client
 ```
 
 > **Note on `AMOCommand`**: In the Rust port, the client pre-fills `client: self.address` when constructing `AMOCommand`. This differs from the Java reference where the server injects the `sender` address. See `labs/lab1/src/README.md` for the full explanation.

@@ -1554,3 +1554,88 @@ fn test27_singleton_paxos() {
     });
     assert_no_violation!(result);
 }
+
+// ---------------------------------------------------------------------------
+// Infrastructure unit tests (no student todo!() required)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_kvstore_basic_ops() {
+    use lab3::KVStore;
+    let mut store = KVStore::new();
+    assert_eq!(
+        store.execute(KvCommand::Put { key: "k".into(), value: "v".into() }),
+        KvResult::Ok
+    );
+    assert_eq!(
+        store.execute(KvCommand::Get { key: "k".into() }),
+        KvResult::Value(Some("v".into()))
+    );
+    assert_eq!(
+        store.execute(KvCommand::Append { key: "k".into(), value: "2".into() }),
+        KvResult::Ok
+    );
+    assert_eq!(
+        store.execute(KvCommand::Get { key: "k".into() }),
+        KvResult::Value(Some("v2".into()))
+    );
+    assert_eq!(
+        store.execute(KvCommand::Get { key: "missing".into() }),
+        KvResult::Value(None)
+    );
+}
+
+#[test]
+fn test_amo_deduplication() {
+    use lab3::{AMOApplication, KVStore};
+    let mut amo = AMOApplication::new(KVStore::new());
+    let client = Address::new("client1");
+    let cmd = AMOCommand {
+        client: client.clone(),
+        seq_num: 1,
+        command: KvCommand::Put { key: "k".into(), value: "v".into() },
+    };
+    let result1 = amo.execute(cmd.clone());
+    let result2 = amo.execute(cmd.clone());
+    assert_eq!(result1, result2);
+    assert!(amo.already_executed(&cmd));
+    let cmd2 = AMOCommand {
+        client: client.clone(),
+        seq_num: 2,
+        command: KvCommand::Get { key: "k".into() },
+    };
+    assert!(!amo.already_executed(&cmd2));
+}
+
+#[test]
+fn test_ballot_ordering() {
+    use lab3::Ballot;
+    let a = Address::new("a");
+    let b = Address::new("b");
+    let b1 = Ballot { num: 1, address: a.clone() };
+    let b2 = Ballot { num: 2, address: a.clone() };
+    assert!(b1 < b2);
+    let b3 = Ballot { num: 1, address: a.clone() };
+    let b4 = Ballot { num: 1, address: b.clone() };
+    assert!(b3 < b4); // "a" < "b"
+    assert_eq!(b1, Ballot { num: 1, address: a.clone() });
+}
+
+#[test]
+fn test_paxos_log_slot_status() {
+    let statuses = vec![
+        PaxosLogSlotStatus::Empty,
+        PaxosLogSlotStatus::Accepted,
+        PaxosLogSlotStatus::Chosen,
+        PaxosLogSlotStatus::Cleared,
+    ];
+    for i in 0..statuses.len() {
+        for j in 0..statuses.len() {
+            if i == j {
+                assert_eq!(statuses[i], statuses[j]);
+            } else {
+                assert_ne!(statuses[i], statuses[j]);
+            }
+        }
+    }
+}

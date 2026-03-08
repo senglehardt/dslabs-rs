@@ -1971,3 +1971,49 @@ fn test20_random_search() {
     });
     assert_no_violation!(result);
 }
+
+// ---------------------------------------------------------------------------
+// Infrastructure unit tests (no student todo!() required)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_kvstore_basic_ops() {
+    use lab2::KVStore;
+    let mut store = KVStore::new();
+    assert_eq!(
+        store.execute(KvCommand::Put { key: "k".into(), value: "v".into() }),
+        KvResult::Ok
+    );
+    assert_eq!(
+        store.execute(KvCommand::Get { key: "k".into() }),
+        KvResult::Value(Some("v".into()))
+    );
+    assert_eq!(
+        store.execute(KvCommand::Get { key: "missing".into() }),
+        KvResult::Value(None)
+    );
+}
+
+#[test]
+fn test_amo_deduplication() {
+    use lab2::{AMOApplication, AMOCommand, KVStore};
+    let mut amo = AMOApplication::new(KVStore::new());
+    let client = Address::new("client1");
+    let cmd = AMOCommand {
+        client: client.clone(),
+        seq_num: 1,
+        command: KvCommand::Put { key: "k".into(), value: "v".into() },
+    };
+    let result1 = amo.execute(cmd.clone());
+    let result2 = amo.execute(cmd.clone());
+    assert_eq!(result1, result2);
+    assert!(amo.already_executed(&cmd));
+}
+
+#[test]
+fn test_view_default() {
+    let view = View::new();
+    assert_eq!(view.view_num, STARTUP_VIEWNUM);
+    assert!(view.primary.is_none());
+    assert!(view.backup.is_none());
+}

@@ -13,7 +13,7 @@
 use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
+use checker::{assert_no_violation, assert_space_exhausted, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
 use framework::{Address, Client, Node, Out};
 use lab1::{
     AMOCommand, Msg, Request, SimpleClient, SimpleServer, TimerMsg,
@@ -350,6 +350,34 @@ fn appends_linearizable(key: &'static str) -> StatePredicate<SearchState> {
     })
 }
 
+/// Prune predicate: stop expanding states once all SearchClients have finished
+/// their command sequence. Used with `assertSpaceExhausted` to verify the state
+/// space is finite and fully explorable — mirrors Java's `addPrune(CLIENTS_DONE)`.
+fn clients_done_prune() -> StatePredicate<SearchState> {
+    StatePredicate::new("clients done (prune)", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchClient>()
+                .map_or(true, |c| c.done)
+        })
+    })
+}
+
+/// Invariant: no client has received a result yet (simulates NONE_DECIDED).
+///
+/// Used in the `no progress with network off` phase: verifies that, given
+/// a depth-0 exploration (initial state only), clients haven't spontaneously
+/// produced results without any network activity.
+fn no_decisions() -> StatePredicate<SearchState> {
+    StatePredicate::new("no decisions", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchClient>()
+                .map_or(true, |c| !c.done && c.inner.result.is_none())
+        })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests (don't require student implementation)
 // ---------------------------------------------------------------------------
@@ -455,6 +483,42 @@ fn test_amo_deduplication() {
     assert!(amo.already_executed(&cmd));
 }
 
+/// AMO seq_num increments — later commands see the latest written value.
+#[ignore = "requires student implementation"]
+#[test]
+fn test_amo_increments_seq_num() {
+    use lab1::{AMOApplication, KVStore};
+    let mut amo = AMOApplication::new(KVStore::new());
+    let client = Address::new("client1");
+    let cmd1 = AMOCommand {
+        client: client.clone(),
+        seq_num: 1,
+        command: KvCommand::Put {
+            key: "k".into(),
+            value: "v1".into(),
+        },
+    };
+    let cmd2 = AMOCommand {
+        client: client.clone(),
+        seq_num: 2,
+        command: KvCommand::Put {
+            key: "k".into(),
+            value: "v2".into(),
+        },
+    };
+    amo.execute(cmd1);
+    amo.execute(cmd2);
+    assert_eq!(
+        amo.execute(AMOCommand {
+            client: client.clone(),
+            seq_num: 3,
+            command: KvCommand::Get { key: "k".into() },
+        })
+        .result,
+        KvResult::Value(Some("v2".into()))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Part 1 — Run tests (test01–test05)
 // ---------------------------------------------------------------------------
@@ -540,7 +604,7 @@ fn test03_multi_client_different_keys() {
     rs.start();
 
     let num_clients = 10usize;
-    let num_rounds = 5usize;
+    let num_rounds = 100usize;
 
     let bridges: Vec<ClientBridge> = (1..=num_clients)
         .map(|i| ClientBridge::new(net.clone(), client_addr(i)))
@@ -571,7 +635,7 @@ fn test04_multi_client_same_key_appends() {
     let (mut rs, net) = make_run_state();
     rs.start();
 
-    let num_clients = 5usize;
+    let num_clients = 10usize;
     let bridges: Vec<ClientBridge> = (1..=num_clients)
         .map(|i| ClientBridge::new(net.clone(), client_addr(i)))
         .collect();
@@ -895,6 +959,64 @@ fn test10_single_client_put_append_get_search() {
         prune: vec![],
     });
     assert_goal_found!(result4);
+
+    // ---- Phase 5: NONE_DECIDED — no progress without network -----------------
+    //
+    // Mirrors Java test07 phase 3: searchSettings.addInvariant(NONE_DECIDED)
+    // .networkActive(false); bfs; assertSpaceExhausted.
+    //
+    // We simulate depth-0 BFS (initial state only, no events delivered).
+    // In the initial state no client has received a result, so `no_decisions`
+    // holds. At depth 0 BFS never expands successors, so it immediately exhausts.
+    let result5 = run_search(SearchConfig {
+        initial: make_search_state(
+            1,
+            vec![
+                KvCommand::Put { key: "foo".into(), value: "bar".into() },
+                KvCommand::Append { key: "foo".into(), value: "2".into() },
+                KvCommand::Get { key: "foo".into() },
+            ],
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some("bar2".into()))),
+            ],
+        ),
+        invariants: vec![no_decisions()],
+        max_depth: Some(0),
+        use_dfs: false,
+        prune: vec![],
+    });
+    assert_space_exhausted!(result5);
+
+    // ---- Phase 6: assertSpaceExhausted — finite state space --------------------
+    //
+    // Mirrors Java test07 phase 2: searchSettings.clearGoals().addPrune(CLIENTS_DONE);
+    // bfs; assertSpaceExhausted.
+    //
+    // Prune once all clients are done. With a correct implementation the state
+    // space is finite and BFS will exhaust it (no invariant violation, no open
+    // timers after done).
+    let result6 = run_search(SearchConfig {
+        initial: make_search_state(
+            1,
+            vec![
+                KvCommand::Put { key: "foo".into(), value: "bar".into() },
+                KvCommand::Append { key: "foo".into(), value: "2".into() },
+                KvCommand::Get { key: "foo".into() },
+            ],
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some("bar2".into()))),
+            ],
+        ),
+        invariants: vec![results_ok()],
+        max_depth: Some(50),
+        use_dfs: false,
+        prune: vec![clients_done_prune()],
+    });
+    assert_space_exhausted!(result6);
 }
 
 /// test11: BFS — single client Append+Append+Get, exhausts state space.
@@ -952,6 +1074,30 @@ fn test11_single_client_append_append_get_search() {
         prune: vec![],
     });
     assert_goal_found!(result_live);
+
+    // ---- Phase 3: assertSpaceExhausted — finite state space --------------------
+    //
+    // Mirrors Java test08 phase 2: addPrune(CLIENTS_DONE); bfs; assertSpaceExhausted.
+    let result_exhausted = run_search(SearchConfig {
+        initial: make_search_state(
+            1,
+            vec![
+                KvCommand::Append { key: "k".into(), value: "a".into() },
+                KvCommand::Append { key: "k".into(), value: "b".into() },
+                KvCommand::Get { key: "k".into() },
+            ],
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some("ab".into()))),
+            ],
+        ),
+        invariants: vec![results_ok()],
+        max_depth: Some(50),
+        use_dfs: false,
+        prune: vec![clients_done_prune()],
+    });
+    assert_space_exhausted!(result_exhausted);
 }
 
 /// test12: BFS — 2 clients different keys.
@@ -1002,6 +1148,28 @@ fn test12_two_clients_different_keys_search() {
         prune: vec![],
     });
     assert_goal_found!(result_live);
+
+    // ---- Phase 3: assertSpaceExhausted — finite state space --------------------
+    //
+    // Mirrors Java test09 phase 2: addPrune(CLIENTS_DONE); bfs; assertSpaceExhausted.
+    let result_exhausted = run_search(SearchConfig {
+        initial: make_search_state(
+            2,
+            vec![
+                KvCommand::Put { key: "k".into(), value: "v".into() },
+                KvCommand::Get { key: "k".into() },
+            ],
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Value(Some("v".into()))),
+            ],
+        ),
+        invariants: vec![results_ok()],
+        max_depth: Some(50),
+        use_dfs: false,
+        prune: vec![clients_done_prune()],
+    });
+    assert_space_exhausted!(result_exhausted);
 }
 
 /// test13: BFS — 2 clients same key appends (linearizable).
@@ -1062,6 +1230,31 @@ fn test13_two_clients_same_key_appends_search() {
         prune: vec![],
     });
     assert_goal_found!(result_live);
+
+    // ---- Phase 3: assertSpaceExhausted — finite state space --------------------
+    //
+    // Mirrors Java test10 phase 2: addPrune(CLIENTS_DONE); bfs; assertSpaceExhausted.
+    // Also adds `appends_linearizable` invariant to mirror APPENDS_LINEARIZABLE.
+    let result_exhausted = run_search(SearchConfig {
+        initial: make_search_state(
+            2,
+            vec![
+                KvCommand::Append { key: "foo".into(), value: "x".into() },
+                KvCommand::Append { key: "foo".into(), value: "y".into() },
+                KvCommand::Append { key: "foo".into(), value: "z".into() },
+            ],
+            vec![
+                Some(KvResult::Ok),
+                Some(KvResult::Ok),
+                Some(KvResult::Ok),
+            ],
+        ),
+        invariants: vec![results_ok(), appends_linearizable("foo")],
+        max_depth: Some(60),
+        use_dfs: false,
+        prune: vec![clients_done_prune()],
+    });
+    assert_space_exhausted!(result_exhausted);
 }
 
 /// test14: BFS — single client multi-command workload (depth-bounded).
