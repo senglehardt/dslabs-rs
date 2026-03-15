@@ -117,7 +117,8 @@ impl AMOApplication {
         // TODO: If this command has already been executed (same client + seq_num),
         // return the cached result without re-executing.
         // Otherwise, execute it via self.app, cache the result, and return it.
-        if let Some(cached) = self.last_results.get(&cmd.client).filter(|r| r.seq_num >= cmd.seq_num) {
+        if let Some(cached)
+            = self.last_results.get(&cmd.client).filter(|r| r.seq_num >= cmd.seq_num) {
             cached.clone()
         } else {
             let result = AMOResult { seq_num: cmd.seq_num, result: self.app.execute(cmd.command) };

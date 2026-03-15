@@ -2,7 +2,7 @@
 //!
 //! Students implement `ViewServer`, `PBServer`, and `PBClient` by filling in the `todo!()` stubs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use checker::{KvCommand, KvResult};
 use framework::{Address, Client, Message, Node, Out, Timer};
@@ -269,11 +269,95 @@ pub struct ClientTimer {
 pub struct ViewServer {
     pub address: Address,
     // TODO: students add fields here for tracking views, pings, etc.
+    pub current_view: View,
+    // which servers have pinged since the most recent PingCheckTimer
+    pub pinged_since_last_ping_check: BTreeSet<Address>,
+    // most recently acked view for each server; thus the outdated pings can be filtered
+    pub latest_pinged_view_num: BTreeMap<Address, u64>,
+    // how many ping intervals each server has most recently missed
+    pub missed_ping_check_timers: BTreeMap<Address, u32>,
 }
 
 impl ViewServer {
     pub fn new(address: Address) -> Self {
-        ViewServer { address }
+        ViewServer {
+            address,
+            current_view: View::new(),
+            pinged_since_last_ping_check: BTreeSet::new(),
+            latest_pinged_view_num: BTreeMap::new(),
+            missed_ping_check_timers: BTreeMap::new(),
+        }
+    }
+
+    fn primary_exists(&self) -> bool {
+        self.current_view.primary.is_some()
+    }
+
+    fn backup_exists(&self) -> bool {
+        self.current_view.backup.is_some()
+    }
+
+    fn primary_has_current_view(&self) -> bool {
+        self.current_view.view_num > STARTUP_VIEWNUM
+            && self.primary_exists()
+            // The next line ensures we receive an ACK from primary before resetting the current view
+            && self.current_view.primary.as_ref().is_some_and(|p| {
+                self.latest_pinged_view_num.get(p) == Some(&self.current_view.view_num)
+            })
+    }
+
+    /// Return last Address in pinged_since_last_ping_check excluding primary or backup
+    fn get_idle_server(&self) -> Option<&Address> {
+        let primary = self.current_view.primary.as_ref();
+        let backup = self.current_view.backup.as_ref();
+        self.pinged_since_last_ping_check
+            .iter()
+            .rev()
+            .find(|addr| Some(*addr) != primary && Some(*addr) != backup)
+    }
+
+    fn sender_is_primary(&self, sender: &Address) -> bool {
+        self.current_view.primary.as_ref() == Some(sender)
+    }
+
+    fn update_missed_ping_check_timers(&mut self) {
+        let known_servers: Vec<_> = self.latest_pinged_view_num.keys().cloned().collect();
+        for addr in known_servers {
+            let pinged = self.pinged_since_last_ping_check.contains(&addr);
+            let miss_count = self.missed_ping_check_timers.entry(addr).or_insert(0);
+            if pinged {
+                *miss_count = 0;
+            } else {
+                *miss_count += 1;
+            }
+        }
+    }
+
+    fn primary_missed_ping_check_timer(&self) -> bool {
+        self.current_view
+            .primary
+            .as_ref()
+            .and_then(|addr| self.missed_ping_check_timers.get(addr))
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn backup_missed_ping_check_timer(&self) -> bool {
+        self.current_view.backup
+            .as_ref()
+            .and_then(|addr| self.missed_ping_check_timers.get(addr))
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn advance_view(&mut self, primary: Option<Address>, backup: Option<Address>) {
+        self.current_view = View {
+            view_num: self.current_view.view_num + 1,
+            primary,
+            backup,
+        };
     }
 }
 
@@ -289,13 +373,50 @@ impl Node for ViewServer {
         );
     }
 
-    fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
         match msg {
-            Msg::Ping(_ping) => {
-                todo!()
+            Msg::Ping(ping) => {
+                //todo!()
+                
+                // Update bookkeeping:
+                self.latest_pinged_view_num.insert(from.clone(), ping.view_num);
+                self.pinged_since_last_ping_check.insert(from.clone());
+                
+                if self.current_view.view_num == STARTUP_VIEWNUM {
+                    // This is the first ping received by the ViewServer
+                    self.current_view = View{
+                        view_num: INITIAL_VIEWNUM,
+                        primary: Some(from.clone()),
+                        backup: None,
+                    };
+                } else if self.current_view.view_num == INITIAL_VIEWNUM {
+                    /* Critical constraint: Do **not** advance to a new view unless the current
+                    primary has acknowledged (pinged with) the current view number.
+                    This prevents split-brain when the primary is slow. */
+                    if self.primary_has_current_view() {
+                        if self.sender_is_primary(&from) {
+                            if let Some(idle_server) = self.get_idle_server().cloned() {
+                                self.current_view = View{
+                                    view_num: INITIAL_VIEWNUM + 1,
+                                    primary: Some(from.clone()),
+                                    backup: Some(idle_server),
+                                };
+                            }
+                        } else if !self.sender_is_primary(&from) {
+                            self.current_view = View{
+                                view_num: INITIAL_VIEWNUM + 1,
+                                primary: self.current_view.primary.clone(),
+                                backup: Some(from.clone()),
+                            };
+                        }
+                    }
+                }
+                out.send(from, Msg::ViewReply(ViewReply{ view: self.current_view.clone() }));  
             }
             Msg::GetView(_) => {
-                todo!()
+                // todo!()
+                // - `Msg::GetView(_)`: Reply with `Msg::ViewReply(ViewReply { view: self.current_view.clone() })`.
+                out.send(from, Msg::ViewReply(ViewReply{ view: self.current_view.clone() }));
             }
             _ => {}
         }
@@ -304,8 +425,42 @@ impl Node for ViewServer {
     fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
         if let TimerMsg::PingCheckTimer(t) = timer {
             // Re-set the timer (ViewServer only uses PingCheckTimer)
+            // todo!()
+            
+            if self.current_view.view_num <= INITIAL_VIEWNUM {
+                out.set_timer(TimerMsg::PingCheckTimer(t), PING_CHECK_MS, PING_CHECK_MS);
+                return
+            }
+            
+            // Need to advance view if primary has not acked since last timer firing
+            // Liveness checks drive the transitions below; primary ACK remains a gate when promoting backup.
+
+            // Update missedPingCheckTimers iteratively for all pings since last pingCheckTimer
+            self.update_missed_ping_check_timers();
+
+            /* "the test cases ensure at least one server is available for client requests"
+            : this means the tests ensure that both primary and backup cannot
+            fail at the same time - also, primary cannot fail without there being
+            a backup because servers >= 2 assumed." */
+
+            // Primary is dead
+            if self.primary_missed_ping_check_timer() {
+                if self.backup_exists() {
+                    if self.primary_has_current_view() {
+                        self.advance_view(
+                            self.current_view.backup.clone(),
+                            self.get_idle_server().cloned(),
+                        );
+                    }
+                }
+            } else if self.backup_missed_ping_check_timer() {
+                self.advance_view(
+                    self.current_view.primary.clone(),
+                    self.get_idle_server().cloned(),
+                );
+            }
+            self.pinged_since_last_ping_check.clear();
             out.set_timer(TimerMsg::PingCheckTimer(t), PING_CHECK_MS, PING_CHECK_MS);
-            todo!()
         }
     }
 }
@@ -320,6 +475,11 @@ pub struct PBServer {
     pub view_server: Address,
     pub app: AMOApplication,
     // TODO: students add fields here for tracking current view, state transfer status, etc.
+    pub current_view: View,
+    pub sync_request: Option<StateTransfer>,
+    pub backup_request: Option<ForwardRequest>,
+    pub backup_reply: Option<ForwardReply>,
+    pub is_synced: bool,
 }
 
 impl PBServer {
@@ -328,7 +488,17 @@ impl PBServer {
             address,
             view_server,
             app: AMOApplication::new(KVStore::new()),
+
+            current_view: View::new(),
+            sync_request: None,
+            backup_request: None,
+            backup_reply: None,
+            is_synced: true,
         }
+    }
+
+    fn iam_primary(&self) -> bool {
+        self.current_view.primary.as_ref() == Some(&self.address)
     }
 }
 
@@ -342,8 +512,19 @@ impl Node for PBServer {
 
     fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
         match msg {
-            Msg::Request(_req) => {
-                todo!()
+            Msg::Request(req) => {
+                // todo!()
+                if !self.iam_primary() {
+                    return
+                }
+
+                if self.sync_request.is_some() || self.backup_request.is_some() {
+                    return
+                }
+
+                if req.command.seq_num == self.current_view.view_num {
+                    
+                }
             }
             Msg::ViewReply(_vr) => {
                 todo!()
