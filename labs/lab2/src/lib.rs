@@ -510,7 +510,7 @@ impl Node for PBServer {
         out.set_timer(TimerMsg::PingTimer(PingTimer {}), PING_MS, PING_MS);
     }
 
-    fn handle(&mut self, msg: Msg, _from: Address, _out: &mut Out<Self>) {
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
         match msg {
             Msg::Request(req) => {
                 // todo!()
@@ -524,6 +524,11 @@ impl Node for PBServer {
 
                 if req.command.seq_num == self.current_view.view_num {
                     
+                    //InvalidView invalidView = new InvalidView(this.currentView);
+                    //Reply r = new Reply(invalidView, m.sequenceNum(), this.currentView);
+                    let result = self.app.execute(req.command);
+                    out.send(from, Msg::Reply(Reply { result: result }));
+                    return
                 }
             }
             Msg::ViewReply(_vr) => {
