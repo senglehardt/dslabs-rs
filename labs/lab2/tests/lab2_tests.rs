@@ -20,7 +20,7 @@ use checker::{assert_no_violation, run_search, KvCommand, KvResult, SearchConfig
 use framework::{Address, Client, Node, Out};
 use lab2::{
     AMOCommand, ClientTimer, GetView, Msg, PBClient, PBServer,
-    Ping, PingCheckTimer, Request, TimerMsg, View, ViewServer,
+    Ping, PingCheckTimer, ReplyResult, Request, TimerMsg, View, ViewServer,
     CLIENT_RETRY_MS, INITIAL_VIEWNUM, PING_CHECK_MS, PING_MS, STARTUP_VIEWNUM,
 };
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
@@ -515,13 +515,13 @@ fn wait_for_view(
 }
 
 /// Serialize a KV command into a `Msg::Request` JSON with AMO wrapper for seq=seq_num.
-fn make_pb_request_json(client_addr: &Address, seq_num: u64, cmd: KvCommand) -> String {
+fn make_pb_request_json(client_addr: &Address, seq_num: u64, cmd: KvCommand, view: View) -> String {
     let amo = AMOCommand {
         client: client_addr.clone(),
         seq_num,
         command: cmd,
     };
-    serde_json::to_string(&Msg::Request(Request { command: amo })).unwrap()
+    serde_json::to_string(&Msg::Request(Request { command: amo, view })).unwrap()
 }
 
 /// Send a KvCommand to `primary` and wait for a Reply with matching seq_num.
@@ -533,7 +533,9 @@ fn pb_send_and_await(
     cmd: KvCommand,
     timeout: Duration,
 ) -> KvResult {
-    let req_json = make_pb_request_json(bridge.addr(), seq_num, cmd.clone());
+    // Start with startup view; update on InvalidView replies from server.
+    let mut current_view = View::new();
+    let mut req_json = make_pb_request_json(bridge.addr(), seq_num, cmd.clone(), current_view.clone());
     for s in all_servers {
         bridge.send(s.clone(), req_json.clone());
     }
@@ -547,8 +549,16 @@ fn pb_send_and_await(
         let poll = remaining.min(Duration::from_millis(50));
         if let Some(json) = bridge.recv_timeout(poll) {
             if let Ok(Msg::Reply(reply)) = serde_json::from_str::<Msg>(&json) {
-                if reply.result.seq_num == seq_num {
-                    return reply.result.result;
+                match reply.result {
+                    ReplyResult::Amo(ref amo) if amo.seq_num == seq_num => {
+                        return amo.result.clone();
+                    }
+                    ReplyResult::InvalidView(ref v) => {
+                        // Server told us the correct view; update and resend.
+                        current_view = v.clone();
+                        req_json = make_pb_request_json(bridge.addr(), seq_num, cmd.clone(), current_view.clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -844,7 +854,7 @@ fn test17_kill_all_servers() {
 
     // Try to get "foo" — should NOT return since old data is lost.
     // Send and verify we don't immediately get a valid result.
-    let req_json = make_pb_request_json(bridge.addr(), 2, KvCommand::Get { key: "foo".into() });
+    let req_json = make_pb_request_json(bridge.addr(), 2, KvCommand::Get { key: "foo".into() }, View::new());
     bridge.send(new_server.clone(), req_json);
     std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 4));
     // We don't assert a specific timeout here, just that we can start a new cluster.
@@ -1178,6 +1188,7 @@ impl SearchPBClient {
                     primary.clone(),
                     Msg::Request(lab2::Request {
                         command: amo.clone(),
+                        view: self.inner.current_view.clone(),
                     }),
                 );
             }

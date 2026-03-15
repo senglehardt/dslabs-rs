@@ -204,11 +204,20 @@ pub struct ViewReply {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Request {
     pub command: AMOCommand,
+    pub view: View,
+}
+
+/// Result of a primary-backup reply: either a real AMO result or an invalid-view error.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReplyResult {
+    Amo(AMOResult),
+    InvalidView(View),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Reply {
-    pub result: AMOResult,
+    pub result: ReplyResult,
+    pub view: View,
 }
 
 /// Primary → backup: forwarded client request.
@@ -522,12 +531,14 @@ impl Node for PBServer {
                     return
                 }
 
-                if req.command.seq_num == self.current_view.view_num {
-                    
+                // Do not process command if views are not the same - return InvalidView to client
+                if req.view != self.current_view {
                     //InvalidView invalidView = new InvalidView(this.currentView);
                     //Reply r = new Reply(invalidView, m.sequenceNum(), this.currentView);
-                    let result = self.app.execute(req.command);
-                    out.send(from, Msg::Reply(Reply { result: result }));
+                    out.send(from, Msg::Reply(Reply {
+                        result: ReplyResult::InvalidView(self.current_view.clone()),
+                        view: self.current_view.clone(),
+                    }));
                     return
                 }
             }
