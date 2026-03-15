@@ -509,6 +509,10 @@ impl PBServer {
     fn iam_primary(&self) -> bool {
         self.current_view.primary.as_ref() == Some(&self.address)
     }
+
+    fn backup_exists(&self) -> bool {
+        self.current_view.backup.is_some()
+    }
 }
 
 impl Node for PBServer {
@@ -523,6 +527,7 @@ impl Node for PBServer {
         match msg {
             Msg::Request(req) => {
                 // todo!()
+                // Only primary can handle requests
                 if !self.iam_primary() {
                     return
                 }
@@ -533,14 +538,44 @@ impl Node for PBServer {
 
                 // Do not process command if views are not the same - return InvalidView to client
                 if req.view != self.current_view {
-                    //InvalidView invalidView = new InvalidView(this.currentView);
-                    //Reply r = new Reply(invalidView, m.sequenceNum(), this.currentView);
                     out.send(from, Msg::Reply(Reply {
                         result: ReplyResult::InvalidView(self.current_view.clone()),
                         view: self.current_view.clone(),
                     }));
                     return
                 }
+
+                let amo_command = AMOCommand{
+                    client: from.clone(),
+                    command: req.command.command,
+                    seq_num: req.command.seq_num,
+                };
+
+                // If already executed here, also already executed on backup
+                if self.app.already_executed(&amo_command) {
+                    return
+                }
+
+                // If backup exists, first send backup the request
+                if self.backup_exists() {
+                    let latest_sequence_num = self
+                        .app
+                        .last_results
+                        .get(&amo_command.client)
+                        .map(|result| result.seq_num);
+                    if latest_sequence_num == Some(amo_command.seq_num) {
+                        let amo_result = self.app.execute(amo_command);
+                        let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
+                        out.send(from.clone(), Msg::Reply(r));
+                        return
+                    }
+                    /*
+                    
+                    this.backupRequest = new BackupRequest(amoCommand, this.currentView);
+                    this.send(this.backupRequest, this.currentView.backup());
+                    this.set(new BackupRequestTimer(this.backupRequest), BACKUP_REQUEST_MILLIS); */
+                }
+
             }
             Msg::ViewReply(_vr) => {
                 todo!()
