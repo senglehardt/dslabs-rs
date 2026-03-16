@@ -256,6 +256,8 @@ pub enum TimerMsg {
     PingCheckTimer(PingCheckTimer),
     PingTimer(PingTimer),
     ClientTimer(ClientTimer),
+    SyncTimer(SyncTimer),
+    BackupRequestTimer(BackupRequestTimer),
 }
 impl Timer for TimerMsg {}
 
@@ -268,6 +270,21 @@ pub struct PingTimer {}
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientTimer {
     pub seq_num: u64,
+}
+
+/// How often to retry a pending BackupRequest to the backup (ms).
+pub const BACKUP_REQUEST_MILLIS: u64 = 25;
+/// How often to retry a pending SyncRequest (state transfer) to the backup (ms).
+pub const SYNC_MILLIS: u64 = 25;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SyncTimer {
+    pub sync_request: SyncRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BackupRequestTimer {
+    pub backup_request: BackupRequest,
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +527,10 @@ impl PBServer {
         self.current_view.primary.as_ref() == Some(&self.address)
     }
 
+    fn iam_backup(&self) -> bool {
+        self.current_view.backup.as_ref() == Some(&self.address)
+    }
+
     fn backup_exists(&self) -> bool {
         self.current_view.backup.is_some()
     }
@@ -551,60 +572,122 @@ impl Node for PBServer {
                     seq_num: req.command.seq_num,
                 };
 
-                // If already executed here, also already executed on backup
-                if self.app.already_executed(&amo_command) {
-                    /*let amo_result = self.app.execute(amo_command);
-                    let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
-                    out.send(from.clone(), Msg::Reply(r));
-                    */
+                // With last_results storing only the latest per client:
+                // - equal seq_num means retry of latest request -> return cached reply
+                // - smaller seq_num means stale request -> ignore
+
+                /*
+                In Java
+                "already_executed" means amoCommand.sequenceNum() < this.maxSequenceNum.get(sender)
+                Meaning strictly less than (already executed)
+                Execute checks for equality ==, and returns a cached result for the current in-flight command
+                
+                In Rust:
+                Both execute and already_executed use >= seq_num:
+                cached.seq_num >= cmd.seq_num  // returns cached if same or higher
+                
+                The behavior is equivalent — Java just happens to use two maps to separate "the latest result" from "the highest number seen," while Rust collapses both into one map since AMOResult carries seq_num. The >= check in Rust correctly handles both the "stale duplicate" and "current in-flight retry" cases in one condition.
+                So no, the Rust lab2 doesn't need a separate maxSequenceNum field — last_results already encodes all the same information.
+                */
+
+                if let Some(cached) = self.app.last_results.get(&amo_command.client) {
+                    if cached.seq_num == amo_command.seq_num {
+                        out.send(from, Msg::Reply(Reply {
+                            result: ReplyResult::Amo(cached.clone()),
+                            view: self.current_view.clone(),
+                        }));
+                    }
+                    // Otherwise, older stale request, return
                     return
                 }
 
                 // If backup exists, first send backup the request
                 if self.backup_exists() {
-                    let latest_sequence_num = self
-                        .app
-                        .last_results
-                        .get(&amo_command.client)
-                        .map(|result| result.seq_num);
-
-                    self.backup_request = Some(BackupRequest{ command: amo_command.clone(), from_client: from.clone() });
-                    out.send(from.clone(), Msg::BackupRequest(BackupRequest { from_client: from.clone(), command: amo_command }));
-                    out.set_timer(TimerMsg::BackupRequestTimer(BackupRequestTimer {}), BACKUP_REQUEST_CHECK_MS, BACKUP_REQUEST_CHECK_MS);
-
-                    /*
-                    this.backupRequest = new BackupRequest(amoCommand, this.currentView);
-                    this.send(this.backupRequest, this.currentView.backup());
-                    this.set(new BackupRequestTimer(this.backupRequest), BACKUP_REQUEST_MILLIS); */
-                    // The following is redundant because aready executed means <=
-                    /*if latest_sequence_num == Some(amo_command.seq_num) {
-                        let amo_result = self.app.execute(amo_command);
-                        let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
-                        out.send(from.clone(), Msg::Reply(r));
-                        return
-                    }*/
-                    /*
-                    In Java
-                    "already_executed" means amoCommand.sequenceNum() < this.maxSequenceNum.get(sender)
-                    Meaning strictly less than (already executed)
-                    Execute checks for equality ==, and returns a cached result for the current in-flight command
-                    
-                    In Rust:
-                    Both execute and already_executed use >= seq_num:
-                    cached.seq_num >= cmd.seq_num  // returns cached if same or higher
-                    
-                    The behavior is equivalent — Java just happens to use two maps to separate "the latest result" from "the highest number seen," while Rust collapses both into one map since AMOResult carries seq_num. The >= check in Rust correctly handles both the "stale duplicate" and "current in-flight retry" cases in one condition.
-                    So no, the Rust lab2 doesn't need a separate maxSequenceNum field — last_results already encodes all the same information.
-                     */
-                    /*
-                    this.backupRequest = new BackupRequest(amoCommand, this.currentView);
-                    this.send(this.backupRequest, this.currentView.backup());
-                    this.set(new BackupRequestTimer(this.backupRequest), BACKUP_REQUEST_MILLIS); */
+                    let backup = self
+                        .current_view
+                        .backup
+                        .clone()
+                        .expect("backup_exists() was true but current_view.backup was None");
+                    let backup_request = BackupRequest { command: amo_command, from_client: from };
+                    self.backup_request = Some(backup_request.clone());
+                    out.send(backup, Msg::BackupRequest(backup_request.clone()));
+                    out.set_timer(
+                        TimerMsg::BackupRequestTimer(BackupRequestTimer { backup_request }),
+                        BACKUP_REQUEST_MILLIS,
+                        BACKUP_REQUEST_MILLIS,
+                    );
+                    return;
                 }
 
+                let amo_result = self.app.execute(amo_command);
+                let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
+                out.send(from, Msg::Reply(r));
             }
-            Msg::ViewReply(_vr) => {
-                todo!()
+            Msg::ViewReply(vr) => {
+                //todo!()
+                if vr.view.view_num == STARTUP_VIEWNUM || vr.view == self.current_view {
+                    return
+                }
+                
+                // If view changes, no server has been synced - this is to avoid sync only occurs once per view change
+                self.is_synced = false;
+                
+                // If view change, pending sync requests don't matter anymore
+                self.sync_request = None;
+
+                // ONLY if there is a view change, handle the following cases in this order
+                // 1. Backup fails - primary must process pending backup request first before proceeding
+                // 2. Primary fails - backup must take over as primary AND respond to client on original primary's request before proceeding
+                // 3. Backup exists - initiate new sync request
+
+                // 1. Backup failed - primary must process pending backup request first and respond to client before proceeding
+                // Pending backup request, I was primary, and I'm still primary - Required for Test 18 to pass
+                if self.backup_request.is_some() && self.iam_primary() && vr.view.primary.clone() == Some(self.address.clone()) {
+                    let amo_command = self.backup_request.clone().unwrap().command;
+                    if self.app.already_executed(&amo_command) {
+                        out.send(from, Msg::ViewReply(ViewReply{view: vr.view.clone()}));
+                    }
+                }
+
+                self.backup_request = None;
+
+                /*
+                if (this.backupRequest != null && this.iAmPrimary() && m.view().primary().equals(this.address())) { // Required for Test 9 to pass
+                    LOGGER.log(Level.FINER, this.address() + " executing command before syncing to backup and returning to " + this.backupRequest.amoCommand().sender());
+                    if (!this.app.alreadyExecuted(this.backupRequest.amoCommand())) { // Required for test 18 to pass (9 requires setting backuprequest to null  as below
+                        //System.out.println(this.address() + " backup failed; primary must complete response to client");
+                        AMOResult amoResult = (AMOResult) this.app.execute(this.backupRequest.amoCommand());
+                        Reply r = new Reply(amoResult.result(), amoResult.sequenceNum(), m.view()); // Notice we use m.view() not this.currentView
+                        this.send(r, this.backupRequest.amoCommand().sender());
+                    }
+                }
+                this.backupRequest = null; //this.currentView = m.view(); //return; // Causes test 14 to fail - must proceed
+                 */
+
+                if self.backup_reply.is_some() && self.iam_backup() && vr.view.primary == Some(self.address.clone()) {
+                    /*let amo_result = self.app.execute(self.backup_reply.unwrap().result.resultAMOResult{ result:, seq_num:}
+                    self.send(r, this.backupReply.amoCommand().sender());
+                    */
+
+                }
+                /*
+                // 2. Primary fails - backup must take over as primary AND respond to client on original primary's request before proceeding
+                // Pending backup request, I was backup, now I'm primary, must respond to client because we executed their command - Required for Test 18 to pass
+                if (this.backupReply != null && this.iAmBackup() && m.view().primary().equals(this.address()) ) { //&& this.backupReply.view().viewNum() == this.getViewNum() - 1 // Only if the backuprequest view of the backup is from the latest view
+                    if (!this.app.alreadyExecuted(this.backupReply.amoCommand())) {
+                        //System.out.println(this.address() + " primary failed; backup must take over and respond to client");
+                        AMOResult amoResult = (AMOResult) this.app.execute(this.backupReply.amoCommand());
+                        Reply r = new Reply(amoResult.result(), amoResult.sequenceNum(), m.view()); // Notice we use m.view() not this.currentView
+                        this.send(r, this.backupReply.amoCommand().sender());
+                    }
+                }
+                this.backupReply = null;
+
+                // Update current view - this is the purpose of handleViewReply - to keep the current view up to date
+                this.currentView = m.view();
+                 */
+
+
             }
             Msg::BackupRequest(_fr) => {
                 todo!()
