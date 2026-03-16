@@ -563,14 +563,33 @@ impl Node for PBServer {
                         .last_results
                         .get(&amo_command.client)
                         .map(|result| result.seq_num);
-                    if latest_sequence_num == Some(amo_command.seq_num) {
+
+                        
+                    /*
+                    this.backupRequest = new BackupRequest(amoCommand, this.currentView);
+                    this.send(this.backupRequest, this.currentView.backup());
+                    this.set(new BackupRequestTimer(this.backupRequest), BACKUP_REQUEST_MILLIS); */
+                    // The following is redundant because aready executed means <=
+                    /*if latest_sequence_num == Some(amo_command.seq_num) {
                         let amo_result = self.app.execute(amo_command);
                         let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
                         out.send(from.clone(), Msg::Reply(r));
                         return
-                    }
+                    }*/
                     /*
+                    In Java
+                    "already_executed" means amoCommand.sequenceNum() < this.maxSequenceNum.get(sender)
+                    Meaning strictly less than (already executed)
+                    Execute checks for equality ==, and returns a cached result for the current in-flight command
                     
+                    In Rust:
+                    Both execute and already_executed use >= seq_num:
+                    cached.seq_num >= cmd.seq_num  // returns cached if same or higher
+                    
+                    The behavior is equivalent — Java just happens to use two maps to separate "the latest result" from "the highest number seen," while Rust collapses both into one map since AMOResult carries seq_num. The >= check in Rust correctly handles both the "stale duplicate" and "current in-flight retry" cases in one condition.
+                    So no, the Rust lab2 doesn't need a separate maxSequenceNum field — last_results already encodes all the same information.
+                     */
+                    /*
                     this.backupRequest = new BackupRequest(amoCommand, this.currentView);
                     this.send(this.backupRequest, this.currentView.backup());
                     this.set(new BackupRequestTimer(this.backupRequest), BACKUP_REQUEST_MILLIS); */
