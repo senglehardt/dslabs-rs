@@ -181,10 +181,10 @@ pub enum Msg {
     ViewReply(ViewReply),
     Request(Request),
     Reply(Reply),
-    ForwardRequest(ForwardRequest),
-    ForwardReply(ForwardReply),
-    StateTransfer(StateTransfer),
-    StateTransferAck(StateTransferAck),
+    BackupRequest(BackupRequest),
+    BackupReply(BackupReply),
+    SyncRequest(SyncRequest),
+    SyncReply(SyncReply),
 }
 impl Message for Msg {}
 
@@ -222,28 +222,28 @@ pub struct Reply {
 
 /// Primary → backup: forwarded client request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ForwardRequest {
+pub struct BackupRequest {
     pub from_client: Address,
     pub command: AMOCommand,
 }
 
 /// Backup → primary: acknowledgement of forwarded request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ForwardReply {
+pub struct BackupReply {
     pub from_client: Address,
     pub result: AMOResult,
 }
 
 /// Primary → new backup: full state transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct StateTransfer {
+pub struct SyncRequest {
     pub view_num: u64,
     pub app: AMOApplication,
 }
 
 /// New backup → primary: acknowledgement of state transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct StateTransferAck {
+pub struct SyncReply {
     pub view_num: u64,
 }
 
@@ -485,9 +485,9 @@ pub struct PBServer {
     pub app: AMOApplication,
     // TODO: students add fields here for tracking current view, state transfer status, etc.
     pub current_view: View,
-    pub sync_request: Option<StateTransfer>,
-    pub backup_request: Option<ForwardRequest>,
-    pub backup_reply: Option<ForwardReply>,
+    pub sync_request: Option<SyncRequest>,
+    pub backup_request: Option<BackupRequest>,
+    pub backup_reply: Option<BackupReply>,
     pub is_synced: bool,
 }
 
@@ -553,6 +553,10 @@ impl Node for PBServer {
 
                 // If already executed here, also already executed on backup
                 if self.app.already_executed(&amo_command) {
+                    /*let amo_result = self.app.execute(amo_command);
+                    let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
+                    out.send(from.clone(), Msg::Reply(r));
+                    */
                     return
                 }
 
@@ -564,7 +568,10 @@ impl Node for PBServer {
                         .get(&amo_command.client)
                         .map(|result| result.seq_num);
 
-                        
+                    self.backup_request = Some(BackupRequest{ command: amo_command.clone(), from_client: from.clone() });
+                    out.send(from.clone(), Msg::BackupRequest(BackupRequest { from_client: from.clone(), command: amo_command }));
+                    out.set_timer(TimerMsg::BackupRequestTimer(BackupRequestTimer {}), BACKUP_REQUEST_CHECK_MS, BACKUP_REQUEST_CHECK_MS);
+
                     /*
                     this.backupRequest = new BackupRequest(amoCommand, this.currentView);
                     this.send(this.backupRequest, this.currentView.backup());
@@ -599,16 +606,16 @@ impl Node for PBServer {
             Msg::ViewReply(_vr) => {
                 todo!()
             }
-            Msg::ForwardRequest(_fr) => {
+            Msg::BackupRequest(_fr) => {
                 todo!()
             }
-            Msg::ForwardReply(_fr) => {
+            Msg::BackupReply(_fr) => {
                 todo!()
             }
-            Msg::StateTransfer(_st) => {
+            Msg::SyncRequest(_st) => {
                 todo!()
             }
-            Msg::StateTransferAck(_sta) => {
+            Msg::SyncReply(_sta) => {
                 todo!()
             }
             _ => {}

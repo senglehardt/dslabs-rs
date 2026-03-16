@@ -52,15 +52,15 @@ AMOCommand
 ### Reply
 AMOResult
 
-### ForwardRequest
+### BackupRequest
 "Primary → backup: forwarded client request."
 
-### ForwardReply
+### BackupReply
 "Backup → primary: acknowledgement of forwarded request."
 
-### StateTransfer
+### SyncRequest
 "Primary → new backup: full state transfer."
 
-### StateTransferAck
+### SyncReply
 "New backup → primary: acknowledgement of state transfer."
 
