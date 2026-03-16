@@ -175,7 +175,9 @@ pub const QUERY_RETRY_MS: u64 = 100;
 
 /// Retry timer for clients.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ClientTimer;
+pub struct ClientTimer {
+    pub seq_num: u64,
+}
 
 /// Timer for periodic shard master queries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

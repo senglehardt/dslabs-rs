@@ -1612,13 +1612,13 @@ fn test_ballot_ordering() {
     use lab3::Ballot;
     let a = Address::new("a");
     let b = Address::new("b");
-    let b1 = Ballot { num: 1, address: a.clone() };
-    let b2 = Ballot { num: 2, address: a.clone() };
+    let b1 = Ballot { seq_num: 1, address: a.clone() };
+    let b2 = Ballot { seq_num: 2, address: a.clone() };
     assert!(b1 < b2);
-    let b3 = Ballot { num: 1, address: a.clone() };
-    let b4 = Ballot { num: 1, address: b.clone() };
+    let b3 = Ballot { seq_num: 1, address: a.clone() };
+    let b4 = Ballot { seq_num: 1, address: b.clone() };
     assert!(b3 < b4); // "a" < "b"
-    assert_eq!(b1, Ballot { num: 1, address: a.clone() });
+    assert_eq!(b1, Ballot { seq_num: 1, address: a.clone() });
 }
 
 #[test]

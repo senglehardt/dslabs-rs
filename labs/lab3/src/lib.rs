@@ -147,7 +147,7 @@ impl AMOApplication {
 /// Ballots are compared first by `num`, then by `address` (lexicographic).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Ballot {
-    pub num: u64,
+    pub seq_num: u64,
     pub address: Address,
 }
 

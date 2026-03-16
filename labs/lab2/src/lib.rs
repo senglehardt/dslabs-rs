@@ -225,13 +225,14 @@ pub struct Reply {
 pub struct BackupRequest {
     pub from_client: Address,
     pub command: AMOCommand,
+    pub view_num: u64,
 }
 
 /// Backup → primary: acknowledgement of forwarded request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BackupReply {
-    pub from_client: Address,
-    pub result: AMOResult,
+    pub command: AMOCommand,
+    pub view: View,
 }
 
 /// Primary → new backup: full state transfer.
@@ -608,7 +609,7 @@ impl Node for PBServer {
                         .backup
                         .clone()
                         .expect("backup_exists() was true but current_view.backup was None");
-                    let backup_request = BackupRequest { command: amo_command, from_client: from };
+                    let backup_request = BackupRequest { command: amo_command, from_client: from, view_num: self.current_view.view_num };
                     self.backup_request = Some(backup_request.clone());
                     out.send(backup, Msg::BackupRequest(backup_request.clone()));
                     out.set_timer(
@@ -665,10 +666,9 @@ impl Node for PBServer {
                  */
 
                 if self.backup_reply.is_some() && self.iam_backup() && vr.view.primary == Some(self.address.clone()) {
-                    /*let amo_result = self.app.execute(self.backup_reply.unwrap().result.resultAMOResult{ result:, seq_num:}
-                    self.send(r, this.backupReply.amoCommand().sender());
-                    */
-
+                    //if !self.app.already_executed(self.backup_reply.clone().unwrap().command)
+                    //    let amo_result = self.app.execute(self.backup_reply.clone().unwrap().command);
+                    //    self.send(r, self.backup_reply.clone().unwrap().command.client);
                 }
                 /*
                 // 2. Primary fails - backup must take over as primary AND respond to client on original primary's request before proceeding
