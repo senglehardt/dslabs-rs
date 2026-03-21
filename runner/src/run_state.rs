@@ -29,10 +29,16 @@ type TimerHeap = BinaryHeap<Reverse<(Instant, String, u64, u64)>>;
 /// heterogeneous nodes in a single collection.
 pub trait AnyNode: Send {
     /// Initialize the node, returning any outbound deliveries to route.
-    fn init_node(&mut self, net: &Network, addr: &Address);
+    fn init_node(&mut self, net: &Network, addr: &Address, timer_heap: &mut TimerHeap);
 
     /// Process a single delivery (message or timer).
-    fn run_one(&mut self, delivery: Delivery, net: &Network, addr: &Address);
+    fn run_one(
+        &mut self,
+        delivery: Delivery,
+        net: &Network,
+        addr: &Address,
+        timer_heap: &mut TimerHeap,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -97,13 +103,19 @@ impl<N: Node> NodeRunner<N> {
 }
 
 impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
-    fn init_node(&mut self, net: &Network, addr: &Address) {
+    fn init_node(&mut self, net: &Network, addr: &Address, timer_heap: &mut TimerHeap) {
         let mut out = Out::<N>::new();
         self.node.init(&mut out);
-        self.drain_outputs(&mut out, net, addr, None);
+        self.drain_outputs(&mut out, net, addr, Some(timer_heap));
     }
 
-    fn run_one(&mut self, delivery: Delivery, net: &Network, addr: &Address) {
+    fn run_one(
+        &mut self,
+        delivery: Delivery,
+        net: &Network,
+        addr: &Address,
+        timer_heap: &mut TimerHeap,
+    ) {
         let mut out = Out::<N>::new();
         match delivery {
             Delivery::Message { from, msg_json, .. } => {
@@ -117,12 +129,7 @@ impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
                 self.node.on_timer(timer, &mut out);
             }
         }
-        // Note: timer_heap is managed in the thread loop, not here.
-        // We drain outputs without a heap reference — the thread loop
-        // will call drain_outputs_with_heap separately.
-        // Actually, let's just drain here without heap; timers from handlers
-        // get delivered directly to the network for re-delivery.
-        self.drain_outputs(&mut out, net, addr, None);
+        self.drain_outputs(&mut out, net, addr, Some(timer_heap));
     }
 }
 
@@ -284,19 +291,48 @@ fn node_thread_loop(
     addr: &Address,
     rx: mpsc::Receiver<Delivery>,
 ) {
+    let mut timer_heap = TimerHeap::new();
+
     // Initialize the node
-    node.init_node(net, addr);
+    node.init_node(net, addr, &mut timer_heap);
 
     // Main event loop
     loop {
+        while let Some(Reverse((deadline, _, _, _))) = timer_heap.peek() {
+            if *deadline > Instant::now() {
+                break;
+            }
+
+            let Reverse((_, timer_json, min_ms, max_ms)) = timer_heap.pop().unwrap();
+            node.run_one(
+                Delivery::Timer {
+                    timer_json,
+                    min_ms,
+                    max_ms,
+                },
+                net,
+                addr,
+                &mut timer_heap,
+            );
+        }
+
+        let recv_timeout = timer_heap
+            .peek()
+            .map(|Reverse((deadline, _, _, _))| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10))
+            })
+            .unwrap_or(Duration::from_millis(10));
+
         // Block on receiving the next delivery.
         // When the network is cleared (stop), this returns Err and the thread exits.
-        match rx.recv_timeout(Duration::from_millis(10)) {
+        match rx.recv_timeout(recv_timeout) {
             Ok(delivery) => {
-                node.run_one(delivery, net, addr);
+                node.run_one(delivery, net, addr, &mut timer_heap);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // No message — continue loop (allows timer checking in future)
+                // No message — continue loop so due timers can be processed.
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {

@@ -54,15 +54,15 @@ pub struct PBServer {
 **`init`**: Sets `PingTimer`. (`PingTimer` is already wired for you.)
 
 **`handle`**:
-- `Msg::ViewReply(vr)`: Update `self.current_view`. If this server just became primary with a new backup, initiate a state transfer: send `Msg::StateTransfer(StateTransfer { view_num, app: self.app.clone() })` to the backup and wait for `StateTransferAck` before serving requests.
+- `Msg::ViewReply(vr)`: Update `self.current_view`. If this server just became primary with a new backup, initiate a state transfer: send `Msg::SyncRequest(SyncRequest { view_num, app: self.app.clone() })` to the backup and wait for `SyncRequestAck` before serving requests.
 - `Msg::Request(req)`: If this server is the primary in the current view:
-  - If there is a backup and state transfer is complete, forward the command to the backup: `Msg::ForwardRequest(ForwardRequest { from_client: from, command: req.command })`.
+  - If there is a backup and state transfer is complete, forward the command to the backup: `Msg::BackupRequest(BackupRequest { from_client: from, command: req.command })`.
   - If there is no backup, execute immediately and reply to the client.
   - If state transfer is pending, drop the request (client will retry).
-- `Msg::ForwardRequest(fr)`: If this server is the backup, execute `self.app.execute(fr.command)` and send back `Msg::ForwardReply(ForwardReply { from_client: fr.from_client, result })`.
-- `Msg::ForwardReply(fr)`: If this server is the primary and the result is for a pending forward, reply to the original client: `Msg::Reply(Reply { result: fr.result })`.
-- `Msg::StateTransfer(st)`: If this server is the backup and `st.view_num` matches the current view, install the transferred app state and reply with `Msg::StateTransferAck(StateTransferAck { view_num: st.view_num })`.
-- `Msg::StateTransferAck(sta)`: Primary marks state transfer as complete for this view.
+- `Msg::BackupRequest(fr)`: If this server is the backup, execute `self.app.execute(fr.command)` and send back `Msg::BackupReply(BackupReply { from_client: fr.from_client, result })`.
+- `Msg::BackupReply(fr)`: If this server is the primary and the result is for a pending forward, reply to the original client: `Msg::Reply(Reply { result: fr.result })`.
+- `Msg::SyncRequest(st)`: If this server is the backup and `st.view_num` matches the current view, install the transferred app state and reply with `Msg::SyncRequestAck(SyncRequestAck { view_num: st.view_num })`.
+- `Msg::SyncRequestAck(sta)`: Primary marks state transfer as complete for this view.
 
 **`on_timer`** (`PingTimer`): Re-set timer. Send `Msg::Ping(Ping { view_num: self.current_view.view_num })` to the ViewServer. Then send `Msg::GetView(GetView {})` to keep the view fresh.
 
@@ -111,10 +111,10 @@ pub struct GetView        {}
 pub struct ViewReply      { pub view: View }
 pub struct Request        { pub command: AMOCommand }
 pub struct Reply          { pub result: AMOResult }
-pub struct ForwardRequest { pub from_client: Address, pub command: AMOCommand }
-pub struct ForwardReply   { pub from_client: Address, pub result: AMOResult }
-pub struct StateTransfer  { pub view_num: u64, pub app: AMOApplication }
-pub struct StateTransferAck { pub view_num: u64 }
+pub struct BackupRequest { pub from_client: Address, pub command: AMOCommand }
+pub struct BackupReply   { pub from_client: Address, pub result: AMOResult }
+pub struct SyncRequest  { pub view_num: u64, pub app: AMOApplication }
+pub struct SyncRequestAck { pub view_num: u64 }
 
 // Timers
 pub struct PingCheckTimer {}   // ViewServer only
@@ -142,16 +142,16 @@ A stops pinging → ViewServer advances to view 3: primary=B, backup=None
 
 ```
 Client → Request(cmd) → Primary
-Primary → ForwardRequest(cmd) → Backup
-Backup  → ForwardReply(result) → Primary
+Primary → BackupRequest(cmd) → Backup
+Backup  → BackupReply(result) → Primary
 Primary → Reply(result) → Client
 ```
 
 ### State transfer (primary gets a new backup)
 
 ```
-Primary → StateTransfer { view_num, app } → Backup
-Backup  → StateTransferAck { view_num } → Primary
+Primary → SyncRequest { view_num, app } → Backup
+Backup  → SyncRequestAck { view_num } → Primary
 (Primary may now serve requests with backup participation)
 ```
 
