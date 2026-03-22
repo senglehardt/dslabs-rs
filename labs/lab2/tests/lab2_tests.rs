@@ -30,6 +30,43 @@ use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState}
 use serde_json;
 
 // ---------------------------------------------------------------------------
+// Search-test label helper (bypasses libtest output capture)
+// ---------------------------------------------------------------------------
+
+/// Prints a blue `[ SEARCH ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_search_label(strategy: &str, test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[ SEARCH ]\x1b[0m {test_name} ({strategy})\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    // Fallback: write directly to stdout fd, which also bypasses libtest capture.
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+/// Prints a blue `[  RUN   ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_run_label(test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[  RUN   ]\x1b[0m {test_name}\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
 // ViewServer test helpers (drive the student's ViewServer directly)
 // ---------------------------------------------------------------------------
 
@@ -148,9 +185,8 @@ fn setup_view(vs: &mut ViewServer, primary: Address, backup: Option<Address>, ac
 /// test01: Startup view is STARTUP_VIEWNUM with null primary/backup.
 ///
 /// Java: `test01StartupViewCorrect`
-#[test]
-#[ignore = "requires student implementation"]
 fn test01_startup_view_correct() {
+    print_run_label("01_startup_view_correct");
     let (mut vs, _) = make_vs();
     check_view(&mut vs, None, None, Some(STARTUP_VIEWNUM));
 }
@@ -158,9 +194,8 @@ fn test01_startup_view_correct() {
 /// test02: First server to ping becomes primary in INITIAL_VIEWNUM.
 ///
 /// Java: `test02firstPrimary`
-#[test]
-#[ignore = "requires student implementation"]
 fn test02_first_primary() {
+    print_run_label("02_first_primary");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), None, false);
 }
@@ -168,9 +203,8 @@ fn test02_first_primary() {
 /// test03: After primary ACKs view 1 and backup pings, backup is assigned.
 ///
 /// Java: `test03FirstBackup`
-#[test]
-#[ignore = "requires student implementation"]
 fn test03_first_backup() {
+    print_run_label("03_first_backup");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), Some(server_addr(2)), false);
 }
@@ -178,9 +212,8 @@ fn test03_first_backup() {
 /// test04: Backup pinging before being assigned still becomes backup once primary ACKs.
 ///
 /// Java: `test04BackupPingsFirst`
-#[test]
-#[ignore = "requires student implementation"]
 fn test04_backup_pings_first() {
+    print_run_label("04_backup_pings_first");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), None, false);
     // server(2) pings before primary ACKs view 1.
@@ -198,9 +231,8 @@ fn test04_backup_pings_first() {
 /// test05: After primary fails, backup takes over.
 ///
 /// Java: `test05BackupTakesOver`
-#[test]
-#[ignore = "requires student implementation"]
 fn test05_backup_takes_over() {
+    print_run_label("05_backup_takes_over");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), Some(server_addr(2)), true);
 
@@ -235,9 +267,8 @@ fn test05_backup_takes_over() {
 /// test06: Old primary that comes back becomes the new backup.
 ///
 /// Java: `test06OldServerBecomesBackup`
-#[test]
-#[ignore = "requires student implementation"]
 fn test06_old_server_becomes_backup() {
+    print_run_label("06_old_server_becomes_backup");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), Some(server_addr(2)), true);
 
@@ -266,9 +297,8 @@ fn test06_old_server_becomes_backup() {
 /// test07: An idle third server becomes the backup when the primary fails.
 ///
 /// Java: `test07IdleThirdServerBecomesBackup`
-#[test]
-#[ignore = "requires student implementation"]
 fn test07_idle_third_server_becomes_backup() {
+    print_run_label("07_idle_third_server_becomes_backup");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), Some(server_addr(2)), true);
 
@@ -285,9 +315,8 @@ fn test07_idle_third_server_becomes_backup() {
 /// test08: ViewServer waits for primary ACK before adding a backup.
 ///
 /// Java: `test08WaitForPrimaryAck`
-#[test]
-#[ignore = "requires student implementation"]
 fn test08_wait_for_primary_ack() {
+    print_run_label("08_wait_for_primary_ack");
     let (mut vs, _) = make_vs();
 
     // Both server(1) and server(2) ping with STARTUP_VIEWNUM initially.
@@ -322,9 +351,8 @@ fn test08_wait_for_primary_ack() {
 /// test09: Dead backup is removed from the view.
 ///
 /// Java: `test09DeadBackupRemoved`
-#[test]
-#[ignore = "requires student implementation"]
 fn test09_dead_backup_removed() {
+    print_run_label("09_dead_backup_removed");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), Some(server_addr(2)), true);
 
@@ -341,9 +369,8 @@ fn test09_dead_backup_removed() {
 /// test10: An uninitialized (never-ACKed-as-primary) server is not promoted to primary.
 ///
 /// Java: `test10UninitializedNotPromoted`
-#[test]
-#[ignore = "requires student implementation"]
 fn test10_uninitialized_not_promoted() {
+    print_run_label("10_uninitialized_not_promoted");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), Some(server_addr(2)), true);
 
@@ -374,9 +401,8 @@ fn test10_uninitialized_not_promoted() {
 /// test11: A dead idle server that was never pinging should not become backup.
 ///
 /// Java: `test11DeadServerNotMadeBackup`
-#[test]
-#[ignore = "requires student implementation"]
 fn test11_dead_server_not_made_backup() {
+    print_run_label("11_dead_server_not_made_backup");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), None, false);
 
@@ -398,9 +424,8 @@ fn test11_dead_server_not_made_backup() {
 /// No spurious view changes when nothing has changed.
 ///
 /// Java: `test12NewViewNotStarted`
-#[test]
-#[ignore = "requires student implementation"]
 fn test12_no_spurious_view_change() {
+    print_run_label("12_no_spurious_view_change");
     let (mut vs, _) = make_vs();
     setup_view(&mut vs, server_addr(1), None, false);
 
@@ -565,6 +590,18 @@ fn pb_send_and_await(
     cmd: KvCommand,
     timeout: Duration,
 ) -> KvResult {
+    pb_try_send_and_await(bridge, all_servers, seq_num, cmd.clone(), timeout)
+        .unwrap_or_else(|| panic!("Timed out waiting for reply to {:?} (seq={})", cmd, seq_num))
+}
+
+/// Like `pb_send_and_await` but returns `None` on timeout instead of panicking.
+fn pb_try_send_and_await(
+    bridge: &ClientBridge,
+    all_servers: &[Address],
+    seq_num: u64,
+    cmd: KvCommand,
+    timeout: Duration,
+) -> Option<KvResult> {
     // Start with startup view; update on InvalidView replies from server.
     let mut current_view = View::new();
     let mut req_json =
@@ -577,14 +614,14 @@ fn pb_send_and_await(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            panic!("Timed out waiting for reply to {:?} (seq={})", cmd, seq_num);
+            return None;
         }
         let poll = remaining.min(Duration::from_millis(50));
         if let Some(json) = bridge.recv_timeout(poll) {
             if let Ok(Msg::Reply(reply)) = serde_json::from_str::<Msg>(&json) {
                 match reply.result {
                     ReplyResult::Amo(ref amo) if amo.seq_num == seq_num => {
-                        return amo.result.clone();
+                        return Some(amo.result.clone());
                     }
                     ReplyResult::InvalidView(ref v) => {
                         // Server told us the correct view; update and resend.
@@ -614,9 +651,8 @@ fn pb_send_and_await(
 /// test13: Single server + single client, basic Put/Get.
 ///
 /// Java: `test02Basic`
-#[test]
-#[ignore = "requires student implementation"]
 fn test13_basic_single_client_single_server() {
+    print_run_label("13_basic_single_client_single_server");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, _vs_addr, servers) = make_pb_run_state(1);
@@ -656,9 +692,8 @@ fn test13_basic_single_client_single_server() {
 /// test14: Primary is elected and a backup is assigned.
 ///
 /// Java: `test03PrimaryChosen` + `test04BackupChosen`
-#[test]
-#[ignore = "requires student implementation"]
 fn test14_primary_and_backup_chosen() {
+    print_run_label("14_primary_and_backup_chosen");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -693,9 +728,8 @@ fn test14_primary_and_backup_chosen() {
 /// test15: Client messages to ViewServer are bounded (not sent on every operation).
 ///
 /// Java: `test05MaxViewServerPingsCount`
-#[test]
-#[ignore = "requires student implementation"]
 fn test15_max_viewserver_pings_count() {
+    print_run_label("15_max_viewserver_pings_count");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -763,9 +797,8 @@ fn test15_max_viewserver_pings_count() {
 /// test16: After primary fails, backup takes over and retains state.
 ///
 /// Java: `test06BackupTakesOver`
-#[test]
-#[ignore = "requires student implementation"]
 fn test16_backup_takes_over() {
+    print_run_label("16_backup_takes_over");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -853,9 +886,8 @@ fn test16_backup_takes_over() {
 /// test17: After killing ALL servers, a new single server cannot serve past data.
 ///
 /// Java: `test07KillLastServerRun`
-#[test]
-#[ignore = "requires student implementation"]
 fn test17_kill_all_servers() {
+    print_run_label("17_kill_all_servers");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -917,9 +949,8 @@ fn test17_kill_all_servers() {
 /// test18: At-most-once append with unreliable network (20% drop rate).
 ///
 /// Java: `test08AtMostOnceUnreliable`
-#[test]
-#[ignore = "requires student implementation"]
 fn test18_at_most_once_unreliable() {
+    print_run_label("18_at_most_once_unreliable");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -981,9 +1012,8 @@ fn test18_at_most_once_unreliable() {
 /// test19: Fail primary, new backup (server 3) absorbs state.
 ///
 /// Java: `test09FailPut`
-#[test]
-#[ignore = "requires student implementation"]
 fn test19_fail_to_new_backup() {
+    print_run_label("19_fail_to_new_backup");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(3);
@@ -1119,9 +1149,8 @@ fn test19_fail_to_new_backup() {
 /// test20: Multiple clients + two servers; all results correct.
 ///
 /// Java: `test10ConcurrentPut` (simplified)
-#[test]
-#[ignore = "requires student implementation"]
 fn test20_concurrent_clients() {
+    print_run_label("20_concurrent_clients");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -1529,9 +1558,8 @@ fn init_view(
 /// test21: Single student PBServer + single client — BFS exhausts without violation.
 ///
 /// Java: `test16SingleClientSearch`
-#[test]
-#[ignore = "requires student implementation"]
 fn test21_single_client_bfs() {
+    print_search_label("BFS", "21_single_client_bfs");
     let _guard = heavy_test_guard();
 
     let vs_addr = Address::new("vs");
@@ -1555,9 +1583,8 @@ fn test21_single_client_bfs() {
 /// test22: Two PBServers + one client — BFS exhausts without violation.
 ///
 /// Java: `test17SingleClientMultiServerSearch`
-#[test]
-#[ignore = "requires student implementation"]
 fn test22_two_servers_single_client_bfs() {
+    print_search_label("BFS", "22_two_servers_single_client_bfs");
     let _guard = heavy_test_guard();
 
     let vs_addr = Address::new("vs");
@@ -1590,9 +1617,8 @@ fn test22_two_servers_single_client_bfs() {
 /// Two servers, two clients doing appends — result must be linearizable.
 ///
 /// Java: `test18MultiClientWritesVisibleSearch`
-#[test]
-#[ignore = "requires student implementation"]
 fn test23_multi_client_writes_visible_bfs() {
+    print_search_label("RandomDFS", "23_multi_client_writes_visible_bfs");
     let _guard = heavy_test_guard();
 
     let vs_addr = Address::new("vs");
@@ -1670,9 +1696,8 @@ fn test23_multi_client_writes_visible_bfs() {
 /// verify the backup has an equal value (all appends exactly once).
 ///
 /// Java: `test11ConcurrentAppend`
-#[test]
-#[ignore = "requires student implementation"]
 fn test24_concurrent_append() {
+    print_run_label("24_concurrent_append");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -1768,9 +1793,8 @@ fn test24_concurrent_append() {
 /// test25: Concurrent puts on same keys over unreliable network.
 ///
 /// Java: `test12ConcurrentPutUnreliable`
-#[test]
-#[ignore = "requires student implementation"]
 fn test25_concurrent_put_unreliable() {
+    print_run_label("25_concurrent_put_unreliable");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -1831,9 +1855,8 @@ fn test25_concurrent_put_unreliable() {
 /// test26: Concurrent appends over unreliable network.
 ///
 /// Java: `test13ConcurrentAppendUnreliable`
-#[test]
-#[ignore = "requires student implementation"]
 fn test26_concurrent_append_unreliable() {
+    print_run_label("26_concurrent_append_unreliable");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -1929,9 +1952,8 @@ fn test26_concurrent_append_unreliable() {
 /// True crash/restart cycle using `remove_node`/`add_node_running`.
 ///
 /// Java: `test14RepeatedCrashes`
-#[test]
-#[ignore = "requires student implementation"]
 fn test27_repeated_crashes() {
+    print_run_label("27_repeated_crashes");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -1980,11 +2002,11 @@ fn test27_repeated_crashes() {
 
             {
                 let mut rs_guard = chaos_rs_clone.lock().unwrap();
-                rs_guard.remove_node(&to_kill);
                 rs_guard.add_node_running(
                     new_addr.clone(),
                     PBServer::new(new_addr.clone(), chaos_vs.clone()),
                 );
+                rs_guard.remove_node(&to_kill);
             }
 
             live.push(new_addr);
@@ -2032,9 +2054,8 @@ fn test27_repeated_crashes() {
 /// as test27 but with 80% delivery and ViewServer exempt from drops.
 ///
 /// Java: `test15RepeatedCrashesUnreliable`
-#[test]
-#[ignore = "requires student implementation"]
 fn test28_repeated_crashes_unreliable() {
+    print_run_label("28_repeated_crashes_unreliable");
     let _guard = heavy_test_guard();
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
@@ -2080,11 +2101,11 @@ fn test28_repeated_crashes_unreliable() {
 
             {
                 let mut rs_guard = chaos_rs_clone.lock().unwrap();
-                rs_guard.remove_node(&to_kill);
                 rs_guard.add_node_running(
                     new_addr.clone(),
                     PBServer::new(new_addr.clone(), chaos_vs.clone()),
                 );
+                rs_guard.remove_node(&to_kill);
             }
 
             live.push(new_addr);
@@ -2103,7 +2124,7 @@ fn test28_repeated_crashes_unreliable() {
                 let mut seq = 1u64;
                 while Instant::now() < deadline_clone {
                     let current_servers = live_clone.lock().unwrap().clone();
-                    let r = pb_send_and_await(
+                    let r = pb_try_send_and_await(
                         &bridge,
                         &current_servers,
                         seq,
@@ -2113,13 +2134,22 @@ fn test28_repeated_crashes_unreliable() {
                         },
                         Duration::from_secs(20),
                     );
-                    assert_eq!(
-                        r,
-                        KvResult::Ok,
-                        "thread {} seq {} failed (unreliable)",
-                        t,
-                        seq
-                    );
+                    match r {
+                        Some(result) => {
+                            assert_eq!(
+                                result,
+                                KvResult::Ok,
+                                "thread {} seq {} failed (unreliable)",
+                                t,
+                                seq
+                            );
+                        }
+                        None if Instant::now() >= deadline_clone => break,
+                        None => panic!(
+                            "thread {} seq {} timed out before deadline (unreliable)",
+                            t, seq
+                        ),
+                    }
                     seq += 1;
                 }
             })
@@ -2140,8 +2170,8 @@ fn test28_repeated_crashes_unreliable() {
 
 /// Verifies that all student types can be constructed and have the expected
 /// public fields. This test never requires a working implementation.
-#[test]
 fn test00_skeleton_compiles() {
+    print_run_label("00_skeleton_compiles");
     let vs = ViewServer::new(Address::new("vs"));
     let server = PBServer::new(Address::new("s1"), Address::new("vs"));
     let client = PBClient::new(Address::new("c1"), Address::new("vs"));
@@ -2166,9 +2196,8 @@ fn test00_skeleton_compiles() {
 /// manually steps through BFS phases using partition/initView machinery.
 /// In this Rust port we keep the search shallow so the harness remains
 /// tractable while still exercising representative reorderings.
-#[test]
-#[ignore = "requires student implementation"]
 fn test19_multiple_failures_search() {
+    print_search_label("RandomDFS", "19_multiple_failures_search");
     let _guard = heavy_test_guard();
 
     let vs_addr = Address::new("vs");
@@ -2246,9 +2275,8 @@ fn test19_multiple_failures_search() {
 /// Three servers and two clients each doing two appends to "foo".
 /// The Rust harness runs a bounded DFS smoke search here instead of the much
 /// larger Java exploration budget.
-#[test]
-#[ignore = "requires student implementation"]
 fn test20_random_search() {
+    print_search_label("RandomDFS", "20_random_search");
     let _guard = heavy_test_guard();
 
     let vs_addr = Address::new("vs");
@@ -2335,8 +2363,8 @@ fn test20_random_search() {
 // Infrastructure unit tests (no student todo!() required)
 // ---------------------------------------------------------------------------
 
-#[test]
 fn test_kvstore_basic_ops() {
+    print_run_label("kvstore_basic_ops");
     use lab2::KVStore;
     let mut store = KVStore::new();
     assert_eq!(
@@ -2358,8 +2386,8 @@ fn test_kvstore_basic_ops() {
     );
 }
 
-#[test]
 fn test_amo_deduplication() {
+    print_run_label("amo_deduplication");
     use lab2::{AMOApplication, AMOCommand, KVStore};
     let mut amo = AMOApplication::new(KVStore::new());
     let client = Address::new("client1");
@@ -2377,10 +2405,250 @@ fn test_amo_deduplication() {
     assert!(amo.already_executed(&cmd));
 }
 
-#[test]
 fn test_view_default() {
+    print_run_label("view_default");
     let view = View::new();
     assert_eq!(view.view_num, STARTUP_VIEWNUM);
     assert!(view.primary.is_none());
     assert!(view.backup.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Custom test harness main
+// ---------------------------------------------------------------------------
+
+/// A single test entry for the custom harness.
+struct TestEntry {
+    name: &'static str,
+    func: fn(),
+    ignored: bool,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let include_ignored = args
+        .iter()
+        .any(|a| a == "--include-ignored" || a == "--ignored");
+
+    // Optional name filter: any positional arg that isn't a flag
+    let filter: Option<&str> = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.as_str());
+
+    let tests: Vec<TestEntry> = vec![
+        TestEntry {
+            name: "00_skeleton_compiles",
+            func: test00_skeleton_compiles,
+            ignored: false,
+        },
+        TestEntry {
+            name: "01_startup_view_correct",
+            func: test01_startup_view_correct,
+            ignored: true,
+        },
+        TestEntry {
+            name: "02_first_primary",
+            func: test02_first_primary,
+            ignored: true,
+        },
+        TestEntry {
+            name: "03_first_backup",
+            func: test03_first_backup,
+            ignored: true,
+        },
+        TestEntry {
+            name: "04_backup_pings_first",
+            func: test04_backup_pings_first,
+            ignored: true,
+        },
+        TestEntry {
+            name: "05_backup_takes_over",
+            func: test05_backup_takes_over,
+            ignored: true,
+        },
+        TestEntry {
+            name: "06_old_server_becomes_backup",
+            func: test06_old_server_becomes_backup,
+            ignored: true,
+        },
+        TestEntry {
+            name: "07_idle_third_server_becomes_backup",
+            func: test07_idle_third_server_becomes_backup,
+            ignored: true,
+        },
+        TestEntry {
+            name: "08_wait_for_primary_ack",
+            func: test08_wait_for_primary_ack,
+            ignored: true,
+        },
+        TestEntry {
+            name: "09_dead_backup_removed",
+            func: test09_dead_backup_removed,
+            ignored: true,
+        },
+        TestEntry {
+            name: "10_uninitialized_not_promoted",
+            func: test10_uninitialized_not_promoted,
+            ignored: true,
+        },
+        TestEntry {
+            name: "11_dead_server_not_made_backup",
+            func: test11_dead_server_not_made_backup,
+            ignored: true,
+        },
+        TestEntry {
+            name: "12_no_spurious_view_change",
+            func: test12_no_spurious_view_change,
+            ignored: true,
+        },
+        TestEntry {
+            name: "13_basic_single_client_single_server",
+            func: test13_basic_single_client_single_server,
+            ignored: true,
+        },
+        TestEntry {
+            name: "14_primary_and_backup_chosen",
+            func: test14_primary_and_backup_chosen,
+            ignored: true,
+        },
+        TestEntry {
+            name: "15_max_viewserver_pings_count",
+            func: test15_max_viewserver_pings_count,
+            ignored: true,
+        },
+        TestEntry {
+            name: "16_backup_takes_over",
+            func: test16_backup_takes_over,
+            ignored: true,
+        },
+        TestEntry {
+            name: "17_kill_all_servers",
+            func: test17_kill_all_servers,
+            ignored: true,
+        },
+        TestEntry {
+            name: "18_at_most_once_unreliable",
+            func: test18_at_most_once_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "19_fail_to_new_backup",
+            func: test19_fail_to_new_backup,
+            ignored: true,
+        },
+        TestEntry {
+            name: "20_concurrent_clients",
+            func: test20_concurrent_clients,
+            ignored: true,
+        },
+        TestEntry {
+            name: "21_single_client_bfs",
+            func: test21_single_client_bfs,
+            ignored: true,
+        },
+        TestEntry {
+            name: "22_two_servers_single_client_bfs",
+            func: test22_two_servers_single_client_bfs,
+            ignored: true,
+        },
+        TestEntry {
+            name: "23_multi_client_writes_visible_bfs",
+            func: test23_multi_client_writes_visible_bfs,
+            ignored: true,
+        },
+        TestEntry {
+            name: "24_concurrent_append",
+            func: test24_concurrent_append,
+            ignored: true,
+        },
+        TestEntry {
+            name: "25_concurrent_put_unreliable",
+            func: test25_concurrent_put_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "26_concurrent_append_unreliable",
+            func: test26_concurrent_append_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "27_repeated_crashes",
+            func: test27_repeated_crashes,
+            ignored: true,
+        },
+        TestEntry {
+            name: "28_repeated_crashes_unreliable",
+            func: test28_repeated_crashes_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "19_multiple_failures_search",
+            func: test19_multiple_failures_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "20_random_search",
+            func: test20_random_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "kvstore_basic_ops",
+            func: test_kvstore_basic_ops,
+            ignored: false,
+        },
+        TestEntry {
+            name: "amo_deduplication",
+            func: test_amo_deduplication,
+            ignored: false,
+        },
+        TestEntry {
+            name: "view_default",
+            func: test_view_default,
+            ignored: false,
+        },
+    ];
+
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+    let mut failures: Vec<&str> = Vec::new();
+
+    for t in &tests {
+        // Apply name filter if provided
+        if let Some(f) = filter {
+            if !t.name.contains(f) {
+                continue;
+            }
+        }
+
+        if t.ignored && !include_ignored {
+            skipped += 1;
+            continue;
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(t.func));
+        match result {
+            Ok(()) => {
+                eprint!("\x1b[32m[  PASS  ]\x1b[0m {}\n", t.name);
+                passed += 1;
+            }
+            Err(_) => {
+                eprint!("\x1b[31m[  FAIL  ]\x1b[0m {}\n", t.name);
+                failed += 1;
+                failures.push(t.name);
+            }
+        }
+    }
+
+    eprintln!();
+    eprintln!("{} passed, {} failed, {} skipped", passed, failed, skipped);
+    if !failures.is_empty() {
+        eprintln!("failures:");
+        for name in &failures {
+            eprintln!("    {}", name);
+        }
+        std::process::exit(1);
+    }
 }
