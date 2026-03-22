@@ -248,9 +248,16 @@ impl RunState {
 
     /// Start all registered nodes in their own threads.
     ///
-    /// Each thread:
-    /// 1. Calls `node.init_node()`
-    /// 2. Enters a loop: receive from inbox, fire due timers, call `run_one()`
+    /// Node initialization is performed **sequentially on the calling thread**
+    /// (in registration order) before any per-node thread is spawned.  This
+    /// guarantees deterministic message ordering during init — matching the
+    /// single-threaded event-loop semantics of the Java DSLabs runner — so that
+    /// the first registered server always becomes primary in primary-backup
+    /// tests.
+    ///
+    /// After all nodes are initialized, each node is handed off to its own
+    /// thread which enters the normal event loop (timer checks + message
+    /// receive).
     ///
     /// # Panics
     /// Panics if already running.
@@ -259,19 +266,37 @@ impl RunState {
         self.running = true;
 
         let nodes = std::mem::take(&mut self.registered);
+
+        // Phase 1: Register all inboxes so that init messages can be routed
+        // to any node (even those not yet initialized).
+        let mut prepared: Vec<(Address, Box<dyn AnyNode>, mpsc::Receiver<Delivery>)> = Vec::new();
         for registered in nodes {
-            let addr = registered.addr;
-            let mut node = registered.node;
+            let rx = self.network.register(registered.addr.clone());
+            prepared.push((registered.addr, registered.node, rx));
+        }
+
+        // Phase 2: Initialize each node sequentially on *this* thread so that
+        // init-produced messages are enqueued in deterministic order.
+        let mut ready: Vec<(
+            Address,
+            Box<dyn AnyNode>,
+            mpsc::Receiver<Delivery>,
+            TimerHeap,
+        )> = Vec::new();
+        for (addr, mut node, rx) in prepared {
+            let mut timer_heap = TimerHeap::new();
+            node.init_node(&self.network, &addr, &mut timer_heap);
+            ready.push((addr, node, rx, timer_heap));
+        }
+
+        // Phase 3: Spawn per-node threads with pre-initialized state.
+        for (addr, node, rx, timer_heap) in ready {
             let net = self.network.clone();
-
-            // Register inbox in the network
-            let rx = net.register(addr.clone());
-
             let thread_addr = addr.clone();
             let handle = thread::Builder::new()
                 .name(format!("node-{}", addr))
                 .spawn(move || {
-                    node_thread_loop(node.as_mut(), &net, &thread_addr, rx);
+                    node_thread_loop_preinit(node, &net, &thread_addr, rx, timer_heap);
                 })
                 .expect("failed to spawn node thread");
 
@@ -383,7 +408,28 @@ fn node_thread_loop(
     // Initialize the node
     node.init_node(net, addr, &mut timer_heap);
 
-    // Main event loop
+    event_loop(node, net, addr, rx, &mut timer_heap);
+}
+
+/// Variant of the node thread loop for nodes that were already initialized on
+/// the main thread (used by `start()`).
+fn node_thread_loop_preinit(
+    mut node: Box<dyn AnyNode>,
+    net: &Network,
+    addr: &Address,
+    rx: mpsc::Receiver<Delivery>,
+    mut timer_heap: TimerHeap,
+) {
+    event_loop(node.as_mut(), net, addr, rx, &mut timer_heap);
+}
+
+fn event_loop(
+    node: &mut dyn AnyNode,
+    net: &Network,
+    addr: &Address,
+    rx: mpsc::Receiver<Delivery>,
+    timer_heap: &mut TimerHeap,
+) {
     loop {
         while let Some(Reverse((deadline, _, _, _))) = timer_heap.peek() {
             if *deadline > Instant::now() {
@@ -399,7 +445,7 @@ fn node_thread_loop(
                 },
                 net,
                 addr,
-                &mut timer_heap,
+                timer_heap,
             );
         }
 
@@ -416,7 +462,7 @@ fn node_thread_loop(
         // When the network is cleared (stop), this returns Err and the thread exits.
         match rx.recv_timeout(recv_timeout) {
             Ok(delivery) => {
-                node.run_one(delivery, net, addr, &mut timer_heap);
+                node.run_one(delivery, net, addr, timer_heap);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // No message — continue loop so due timers can be processed.

@@ -11,3 +11,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 runner = { workspace = true }
+
+[[test]]
+name = "lab1_tests"
+harness = false

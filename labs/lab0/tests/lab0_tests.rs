@@ -22,6 +22,43 @@ use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState}
 use serde_json;
 
 // ---------------------------------------------------------------------------
+// Search-test label helper (bypasses libtest output capture)
+// ---------------------------------------------------------------------------
+
+/// Prints a blue `[ SEARCH ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_search_label(strategy: &str, test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[ SEARCH ]\x1b[0m {test_name} ({strategy})\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    // Fallback: write directly to stdout fd, which also bypasses libtest capture.
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+/// Prints a blue `[  RUN   ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_run_label(test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[  RUN   ]\x1b[0m {test_name}\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
 // Address helpers
 // ---------------------------------------------------------------------------
 
@@ -218,8 +255,8 @@ fn make_search_state(pings: Vec<Ping>) -> SearchState {
 // ---------------------------------------------------------------------------
 
 /// The skeleton should compile and fields be accessible.
-#[test]
 fn test_skeleton_compiles() {
+    print_run_label("skeleton_compiles");
     let server = PingServer::new(Address::new("server"));
     let client = PingClient::new(Address::new("client"), Address::new("server"));
     assert!(client.result.is_none());
@@ -228,8 +265,8 @@ fn test_skeleton_compiles() {
 }
 
 /// PingApplication executes correctly (not student code — no todo!()).
-#[test]
 fn test_ping_application_execute() {
+    print_run_label("ping_application_execute");
     let mut app = PingApplication;
     let result = app.execute(Ping("hello".to_string()));
     assert_eq!(result, Pong("hello".to_string()));
@@ -240,9 +277,8 @@ fn test_ping_application_execute() {
 // ---------------------------------------------------------------------------
 
 /// test01: A single client sends Ping("Hello, World!") and expects Pong("Hello, World!").
-#[test]
-#[ignore = "requires student implementation"]
 fn test01_basic_ping() {
+    print_run_label("01_basic_ping");
     let (mut rs, net) = make_run_state();
     rs.start();
     let bridge = ClientBridge::new(net.clone(), client_addr(1));
@@ -262,9 +298,8 @@ fn test01_basic_ping() {
 // ---------------------------------------------------------------------------
 
 /// test02: 10 clients each send a distinct ping and expect the matching pong.
-#[test]
-#[ignore = "requires student implementation"]
 fn test02_multiple_clients_ping() {
+    print_run_label("02_multiple_clients_ping");
     let (mut rs, net) = make_run_state();
     rs.start();
 
@@ -288,9 +323,8 @@ fn test02_multiple_clients_ping() {
 
 /// test03: Single client sends 20 pings on a lossy network (50% drop rate).
 /// PingClient must retry until it receives each pong.
-#[test]
-#[ignore = "requires student implementation"]
 fn test03_messages_dropped() {
+    print_run_label("03_messages_dropped");
     let (mut rs, net) = make_run_state();
     net.set_drop_rate(0.5);
     rs.start();
@@ -319,9 +353,8 @@ fn test03_messages_dropped() {
 ///   guards on `result.is_none()` and stops re-arming after receiving a Pong.
 ///   A buggy unconditional `set_timer` leaves a timer in the queue after done,
 ///   which this invariant catches directly.
-#[test]
-#[ignore = "requires student implementation"]
 fn test04_ping_search() {
+    print_search_label("BFS", "04_ping_search");
     let pings: Vec<Ping> = (1..=5).map(|i| Ping(format!("ping-{}", i))).collect();
 
     // ---- Phase 1: RESULTS_OK safety check (bounded) -------------------------
@@ -414,4 +447,104 @@ fn test04_ping_search() {
         max_time: None,
     });
     assert_no_violation!(result3);
+}
+
+// ---------------------------------------------------------------------------
+// Custom test harness main
+// ---------------------------------------------------------------------------
+
+/// A single test entry for the custom harness.
+struct TestEntry {
+    name: &'static str,
+    func: fn(),
+    ignored: bool,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let include_ignored = args
+        .iter()
+        .any(|a| a == "--include-ignored" || a == "--ignored");
+
+    // Optional name filter: any positional arg that isn't a flag
+    let filter: Option<&str> = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.as_str());
+
+    let tests: Vec<TestEntry> = vec![
+        TestEntry {
+            name: "skeleton_compiles",
+            func: test_skeleton_compiles,
+            ignored: false,
+        },
+        TestEntry {
+            name: "ping_application_execute",
+            func: test_ping_application_execute,
+            ignored: false,
+        },
+        TestEntry {
+            name: "01_basic_ping",
+            func: test01_basic_ping,
+            ignored: true,
+        },
+        TestEntry {
+            name: "02_multiple_clients_ping",
+            func: test02_multiple_clients_ping,
+            ignored: true,
+        },
+        TestEntry {
+            name: "03_messages_dropped",
+            func: test03_messages_dropped,
+            ignored: true,
+        },
+        TestEntry {
+            name: "04_ping_search",
+            func: test04_ping_search,
+            ignored: true,
+        },
+    ];
+
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+    let mut failures: Vec<&str> = Vec::new();
+
+    for t in &tests {
+        // Apply name filter if provided
+        if let Some(f) = filter {
+            if !t.name.contains(f) {
+                continue;
+            }
+        }
+
+        if t.ignored && !include_ignored {
+            skipped += 1;
+            continue;
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(t.func));
+        match result {
+            Ok(()) => {
+                eprint!("\x1b[32m[  PASS  ]\x1b[0m {}\n", t.name);
+                passed += 1;
+            }
+            Err(_) => {
+                eprint!("\x1b[31m[  FAIL  ]\x1b[0m {}\n", t.name);
+                failed += 1;
+                failures.push(t.name);
+            }
+        }
+    }
+
+    eprintln!();
+    eprintln!("{} passed, {} failed, {} skipped", passed, failed, skipped);
+    if !failures.is_empty() {
+        eprintln!("failures:");
+        for name in &failures {
+            eprintln!("    {}", name);
+        }
+        std::process::exit(1);
+    }
 }
