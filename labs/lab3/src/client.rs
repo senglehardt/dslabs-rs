@@ -46,7 +46,18 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
     }
 
     fn on_timer(&mut self, _timer: TimerMsg, out: &mut Out<Self>) {
-        todo!()
+        // todo!()
+        if let Some(pending) = &self.pending {
+            if self.servers.len() > 0 { // Can't send if no servers known
+                out.broadcast(
+                    self.servers.clone(),
+                    GenericMsg::PaxosRequest(PaxosRequest {
+                        command: pending.clone(),
+                    }),
+                );
+            }
+            out.set_timer(TimerMsg::ClientTimer(ClientTimer), crate::CLIENT_RETRY_MS, crate::CLIENT_RETRY_MS);
+        }
     }
 }
 
@@ -58,7 +69,24 @@ impl Client for PaxosClient {
     type Result = KvResult;
 
     fn send_command(&mut self, cmd: KvCommand, out: &mut Out<Self>) {
-        todo!()
+        // todo!()
+        self.seq_num += 1;
+        let amo_command = AMOCommand {
+            client: self.address.clone(),
+            seq_num: self.seq_num,
+            command: cmd,
+        };
+        self.pending = Some(amo_command.clone());
+        self.result = None;
+        if self.servers.len() > 0 {
+            out.broadcast(
+                self.servers.clone(),
+                GenericMsg::PaxosRequest(PaxosRequest {
+                    command: amo_command,
+                }),
+            );
+        }
+        out.set_timer(TimerMsg::ClientTimer(ClientTimer), CLIENT_RETRY_MS, CLIENT_RETRY_MS);
     }
 
     fn has_result(&self) -> bool {
@@ -69,3 +97,17 @@ impl Client for PaxosClient {
         self.result.clone()
     }
 }
+
+/*
+
+**`send_command`**: Increment `seq_num`.
+Build `AMOCommand { client: self.address, seq_num, command }`.
+Store as `self.pending`. Broadcast `Msg::PaxosRequest(PaxosRequest { command })` to all servers (you don't know who is leader).
+Set `ClientTimer` with `CLIENT_RETRY_MS`.
+
+**`handle`** (`Msg::PaxosReply(reply)`):
+If `reply.result.seq_num == self.seq_num`, store `reply.result.result` as `self.result`.
+
+**`on_timer`** (`ClientTimer`): If no result yet, rebroadcast the pending request and reset the timer.
+
+*/
