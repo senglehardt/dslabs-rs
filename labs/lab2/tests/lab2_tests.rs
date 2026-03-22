@@ -17,12 +17,14 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
+use checker::{
+    assert_no_violation, find_goal_state, run_search, KvCommand, KvResult, SearchConfig,
+    SearchStrategy, StatePredicate, StepDescription,
+};
 use framework::{Address, Client, Node, Out};
 use lab2::{
-    AMOCommand, GetView, Msg, PBClient, PBServer, Ping, PingCheckTimer, Reply,
-    ReplyResult, Request, TimerMsg, View, ViewServer, INITIAL_VIEWNUM,
-    PING_CHECK_MS, PING_MS, STARTUP_VIEWNUM,
+    AMOCommand, GetView, Msg, PBClient, PBServer, Ping, PingCheckTimer, Reply, ReplyResult,
+    Request, TimerMsg, View, ViewServer, INITIAL_VIEWNUM, PING_CHECK_MS, PING_MS, STARTUP_VIEWNUM,
 };
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
@@ -476,7 +478,7 @@ fn heavy_test_guard() -> MutexGuard<'static, ()> {
     HEAVY_TEST_MUTEX
         .get_or_init(|| Mutex::new(()))
         .lock()
-    .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Query the ViewServer for its current view via a ClientBridge.
@@ -565,7 +567,8 @@ fn pb_send_and_await(
 ) -> KvResult {
     // Start with startup view; update on InvalidView replies from server.
     let mut current_view = View::new();
-    let mut req_json = make_pb_request_json(bridge.addr(), seq_num, cmd.clone(), current_view.clone());
+    let mut req_json =
+        make_pb_request_json(bridge.addr(), seq_num, cmd.clone(), current_view.clone());
     for s in all_servers {
         bridge.send(s.clone(), req_json.clone());
     }
@@ -586,7 +589,12 @@ fn pb_send_and_await(
                     ReplyResult::InvalidView(ref v) => {
                         // Server told us the correct view; update and resend.
                         current_view = v.clone();
-                        req_json = make_pb_request_json(bridge.addr(), seq_num, cmd.clone(), current_view.clone());
+                        req_json = make_pb_request_json(
+                            bridge.addr(),
+                            seq_num,
+                            cmd.clone(),
+                            current_view.clone(),
+                        );
                     }
                     _ => {}
                 }
@@ -893,7 +901,12 @@ fn test17_kill_all_servers() {
 
     // Try to get "foo" — should NOT return since old data is lost.
     // Send and verify we don't immediately get a valid result.
-    let req_json = make_pb_request_json(bridge.addr(), 2, KvCommand::Get { key: "foo".into() }, View::new());
+    let req_json = make_pb_request_json(
+        bridge.addr(),
+        2,
+        KvCommand::Get { key: "foo".into() },
+        View::new(),
+    );
     bridge.send(new_server.clone(), req_json);
     std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 4));
     // We don't assert a specific timeout here, just that we can start a new cluster.
@@ -1297,7 +1310,13 @@ impl framework::Node for SearchPBClient {
         }
     }
 
-    fn on_timer(&mut self, _timer: TimerMsg, _out: &mut Out<Self>) {
+    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        // Forward timer to inner PBClient so client retry logic is explored.
+        let mut inner_out = Out::<PBClient>::new();
+        self.inner.on_timer(timer, &mut inner_out);
+        for env in inner_out.drain_messages() {
+            out.send(env.to, env.msg);
+        }
     }
 }
 
@@ -1317,6 +1336,7 @@ fn results_ok() -> StatePredicate<SearchState> {
 /// Goal predicate: all SearchPBClients have finished their command sequence.
 /// Used as an inverted invariant ("clients not yet done") to check liveness —
 /// if BFS finds a violation, a done state was reached.
+#[allow(dead_code)]
 fn clients_not_yet_done() -> StatePredicate<SearchState> {
     StatePredicate::new("clients not yet done", |s: &SearchState| {
         !s.nodes.values().all(|node| {
@@ -1341,6 +1361,7 @@ fn clients_done() -> StatePredicate<SearchState> {
 /// Prune predicate: cut off branches once outstanding search work grows past a
 /// small smoke-test budget. This keeps the Rust search harness tractable while
 /// still checking the invariant across representative reorderings.
+#[allow(dead_code)]
 fn search_work_too_large(max_messages: usize, max_timers: usize) -> StatePredicate<SearchState> {
     StatePredicate::new("search work too large", move |s: &SearchState| {
         let timer_count: usize = s.timers.values().map(|queue| queue.len()).sum();
@@ -1351,6 +1372,7 @@ fn search_work_too_large(max_messages: usize, max_timers: usize) -> StatePredica
 /// Check that the goal IS reachable: run BFS with `clients_not_yet_done` as the
 /// only invariant. BFS finds a violation the moment all clients finish.
 /// Panics if the state space is exhausted without finding a done state.
+#[allow(unused_macros)]
 macro_rules! assert_goal_found {
     ($result:expr) => {
         match $result {
@@ -1423,6 +1445,87 @@ fn make_student_search_state(n_servers: usize, n_clients: usize) -> SearchState 
     SearchState::new(nodes)
 }
 
+/// BFS warm-start: advance the system to a state where a view with the given
+/// primary and backup is established and all servers have received ViewReply
+/// messages. Constrains BFS to ViewServer-related activity only (timers + messages
+/// involving the VS address), matching Java's `initView()` pattern.
+///
+/// Returns the warmed-up SearchState, or panics if the goal is unreachable
+/// within `max_depth` steps.
+fn init_view(
+    initial: SearchState,
+    vs_addr: &Address,
+    target_primary: &Address,
+    target_backup: Option<&Address>,
+    server_addrs: &[Address],
+    max_depth: usize,
+) -> SearchState {
+    let primary = target_primary.clone();
+    let backup = target_backup.cloned();
+    let servers: Vec<Address> = server_addrs.to_vec();
+
+    // Step filter: allow VS timers, server PingTimers (so servers can send pings
+    // to VS), and any message delivery involving the VS address. This matches
+    // Java's networkActive(false) + nodeActive(vsa) + selective link enabling.
+    let vs_filter = vs_addr.clone();
+    let allowed_servers: Vec<Address> = server_addrs.to_vec();
+    let step_filter = move |step: &StepDescription| -> bool {
+        match step {
+            StepDescription::TimerFired {
+                addr, timer_json, ..
+            } => {
+                *addr == vs_filter
+                    || (allowed_servers.contains(addr) && timer_json.contains("PingTimer"))
+            }
+            StepDescription::MessageDelivered { from, to, .. } => {
+                *from == vs_filter || *to == vs_filter
+            }
+            StepDescription::Initial => true,
+        }
+    };
+
+    // Goal: the ViewServer's current view matches the target AND ViewReply
+    // messages for each server are present in the network.
+    let vs_goal = vs_addr.clone();
+    let target_view_num = if backup.is_some() { 2 } else { 1 };
+    let goal = move |s: &SearchState| -> bool {
+        // Check that ViewReply messages for target view exist in-network for all servers.
+        let has_view_replies = servers.iter().all(|server| {
+            s.network.iter().any(|env| {
+                env.0.from == vs_goal
+                    && env.0.to == *server
+                    && env.0.msg_json.contains("ViewReply")
+                    && env
+                        .0
+                        .msg_json
+                        .contains(&format!("\"view_num\":{}", target_view_num))
+            })
+        });
+
+        // Check that the VS node state reflects the correct view by looking at
+        // ViewReply messages addressed to servers containing the right primary.
+        let has_primary_in_replies = s.network.iter().any(|env| {
+            env.0.from == vs_goal
+                && env.0.msg_json.contains("ViewReply")
+                && env
+                    .0
+                    .msg_json
+                    .contains(&format!("\"primary\":\"{}\"", primary))
+        });
+
+        has_view_replies && has_primary_in_replies
+    };
+
+    find_goal_state(
+        initial,
+        goal,
+        Some(&step_filter),
+        max_depth,
+        Some(Duration::from_secs(60)),
+    )
+    .expect("init_view: failed to reach target view within max_depth/max_time")
+}
+
 /// test21: Single student PBServer + single client — BFS exhausts without violation.
 ///
 /// Java: `test16SingleClientSearch`
@@ -1431,13 +1534,20 @@ fn make_student_search_state(n_servers: usize, n_clients: usize) -> SearchState 
 fn test21_single_client_bfs() {
     let _guard = heavy_test_guard();
 
-    let initial = make_student_search_state(1, 1);
+    let vs_addr = Address::new("vs");
+    let s1 = server_addr(1);
+
+    let cold = make_student_search_state(1, 1);
+    // Warm-start: advance to view 1 with server1 as primary (no backup).
+    let initial = init_view(cold, &vs_addr, &s1, None, &[s1.clone()], 1000);
+
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
-        max_depth: Some(10),
-        use_dfs: false,
-        prune: vec![clients_done(), search_work_too_large(8, 8)],
+        max_depth: Some(30),
+        strategy: SearchStrategy::Bfs,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(30)),
     });
     assert_no_violation!(result);
 }
@@ -1450,13 +1560,28 @@ fn test21_single_client_bfs() {
 fn test22_two_servers_single_client_bfs() {
     let _guard = heavy_test_guard();
 
-    let initial = make_student_search_state(2, 1);
+    let vs_addr = Address::new("vs");
+    let s1 = server_addr(1);
+    let s2 = server_addr(2);
+
+    let cold = make_student_search_state(2, 1);
+    // Warm-start: advance to view 2 with primary=s1, backup=s2.
+    let initial = init_view(
+        cold,
+        &vs_addr,
+        &s1,
+        Some(&s2),
+        &[s1.clone(), s2.clone()],
+        1000,
+    );
+
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
-        max_depth: Some(8),
-        use_dfs: false,
-        prune: vec![clients_done(), search_work_too_large(10, 10)],
+        max_depth: Some(20),
+        strategy: SearchStrategy::Bfs,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(30)),
     });
     assert_no_violation!(result);
 }
@@ -1516,12 +1641,23 @@ fn test23_multi_client_writes_visible_bfs() {
 
     let initial = SearchState::new(nodes);
 
-    let result = run_search(SearchConfig {
+    // Warm-start: advance to view 2 with primary=s1, backup=s2.
+    let warmed = init_view(
         initial,
+        &vs_addr,
+        &s1,
+        Some(&s2),
+        &[s1.clone(), s2.clone()],
+        1000,
+    );
+
+    let result = run_search(SearchConfig {
+        initial: warmed,
         invariants: vec![results_ok()],
-        max_depth: Some(4),
-        use_dfs: true,
-        prune: vec![clients_done(), search_work_too_large(10, 10)],
+        max_depth: Some(25),
+        strategy: SearchStrategy::RandomDfs,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(30)),
     });
     assert_no_violation!(result);
 }
@@ -1661,7 +1797,10 @@ fn test25_concurrent_put_unreliable() {
                         &bridge,
                         &servers_clone,
                         seq_base + 1,
-                        KvCommand::Put { key: key.clone(), value: val.clone() },
+                        KvCommand::Put {
+                            key: key.clone(),
+                            value: val.clone(),
+                        },
                         timeout,
                     );
                     assert_eq!(r, KvResult::Ok, "Put key={} failed", key);
@@ -1675,7 +1814,8 @@ fn test25_concurrent_put_unreliable() {
                     assert_eq!(
                         r,
                         KvResult::Value(Some(val.clone())),
-                        "Get key={} wrong", key
+                        "Get key={} wrong",
+                        key
                     );
                 }
             })
@@ -1698,6 +1838,8 @@ fn test26_concurrent_append_unreliable() {
 
     let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
     net.set_drop_rate(0.2);
+    // Exempt ViewServer from drops — matches Java's nodeUnreliable(vsa, false).
+    net.set_node_reliable(&vs_addr, true);
     rs.start();
 
     let probe = ClientBridge::new(net.clone(), Address::new("probe26"));
@@ -1782,12 +1924,9 @@ fn test26_concurrent_append_unreliable() {
     rs.stop();
 }
 
-/// test27: Repeated crashes — 3 clients doing sequential puts for ~10s while a
-/// chaos thread periodically deregisters one server (leaving the other running).
-///
-/// Note: In Rust we cannot add new nodes while `RunState` is running, so crashes
-/// are simulated by `net.deregister`. We keep at least one server alive at all
-/// times so the primary always has a path to the ViewServer.
+/// test27: Repeated crashes — 3 clients doing sequential puts while a chaos
+/// thread periodically kills a random server and adds a fresh replacement.
+/// True crash/restart cycle using `remove_node`/`add_node_running`.
 ///
 /// Java: `test14RepeatedCrashes`
 #[test]
@@ -1795,11 +1934,9 @@ fn test26_concurrent_append_unreliable() {
 fn test27_repeated_crashes() {
     let _guard = heavy_test_guard();
 
-    // Start with 3 PB servers so there is a backup to fail over to.
-    let (mut rs, net, vs_addr, servers) = make_pb_run_state(3);
+    let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
     rs.start();
 
-    // Let the view settle (server1 = primary, server2 = backup).
     let probe = ClientBridge::new(net.clone(), Address::new("probe27"));
     wait_for_view(
         &probe,
@@ -1810,44 +1947,70 @@ fn test27_repeated_crashes() {
     );
     std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 4));
 
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let total_servers = Arc::new(AtomicUsize::new(servers.len()));
+    let live_servers = Arc::new(Mutex::new(servers.clone()));
 
-    // Chaos thread: every PING_CHECK_MS*10, deregister the last server in the
-    // list (leaving the first two alive — one will always be primary/backup).
-    let chaos_net = net.clone();
-    let chaos_server = servers[2].clone();
+    let chaos_rs = Arc::new(Mutex::new(rs));
+    let chaos_rs_clone = chaos_rs.clone();
+    let chaos_vs = vs_addr.clone();
+    let chaos_live = live_servers.clone();
+    let chaos_total = total_servers.clone();
     let stop_clone = stop_flag.clone();
     let chaos = std::thread::spawn(move || {
-        let mut crashed = false;
         while !stop_clone.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 10));
-            if !crashed {
-                chaos_net.deregister(&chaos_server);
-                crashed = true;
+            if stop_clone.load(Ordering::Relaxed) {
+                break;
             }
-            // Single crash is sufficient to exercise failover logic.
+
+            let mut live = chaos_live.lock().unwrap();
+            if live.is_empty() {
+                continue;
+            }
+            let kill_idx = chaos_total.load(Ordering::Relaxed) % live.len();
+            let to_kill = live.remove(kill_idx);
+
+            let n = chaos_total.fetch_add(1, Ordering::Relaxed) + 1;
+            let new_addr = server_addr(n);
+
+            {
+                let mut rs_guard = chaos_rs_clone.lock().unwrap();
+                rs_guard.remove_node(&to_kill);
+                rs_guard.add_node_running(
+                    new_addr.clone(),
+                    PBServer::new(new_addr.clone(), chaos_vs.clone()),
+                );
+            }
+
+            live.push(new_addr);
         }
     });
 
-    // 3 clients each do sequential puts for 10 seconds.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let client_handles: Vec<_> = (1usize..=2)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client_live = live_servers.clone();
+    let client_handles: Vec<_> = (1usize..=3)
         .map(|t| {
             let net_clone = net.clone();
-            let servers_clone = servers.clone();
+            let live_clone = client_live.clone();
             let deadline_clone = deadline;
             std::thread::spawn(move || {
                 let bridge = ClientBridge::new(net_clone, client_addr(t));
                 let mut seq = 1u64;
                 while Instant::now() < deadline_clone {
-                    let key = format!("t{}k{}", t, seq);
-                    let val = format!("t{}v{}", t, seq);
+                    let current_servers = live_clone.lock().unwrap().clone();
                     let r = pb_send_and_await(
                         &bridge,
-                        &servers_clone,
+                        &current_servers,
                         seq,
-                        KvCommand::Put { key, value: val },
+                        KvCommand::Put {
+                            key: format!("t{}k{}", t, seq),
+                            value: format!("t{}v{}", t, seq),
+                        },
                         Duration::from_secs(10),
                     );
                     assert_eq!(r, KvResult::Ok, "thread {} seq {} failed", t, seq);
@@ -1862,10 +2025,11 @@ fn test27_repeated_crashes() {
     }
     stop_flag.store(true, Ordering::Relaxed);
     chaos.join().expect("chaos thread panicked");
-    rs.stop();
+    chaos_rs.lock().unwrap().stop();
 }
 
-/// test28: Repeated crashes over unreliable network.
+/// test28: Repeated crashes over unreliable network — same crash/restart cycle
+/// as test27 but with 80% delivery and ViewServer exempt from drops.
 ///
 /// Java: `test15RepeatedCrashesUnreliable`
 #[test]
@@ -1873,49 +2037,90 @@ fn test27_repeated_crashes() {
 fn test28_repeated_crashes_unreliable() {
     let _guard = heavy_test_guard();
 
-    let (mut rs, net, vs_addr, servers) = make_pb_run_state(3);
+    let (mut rs, net, vs_addr, servers) = make_pb_run_state(2);
     net.set_drop_rate(0.2);
+    // Exempt ViewServer from drops — matches Java's nodeUnreliable(vsa, false).
+    net.set_node_reliable(&vs_addr, true);
     rs.start();
 
     let probe = ClientBridge::new(net.clone(), Address::new("probe28"));
     wait_for_any_full_view(&probe, &vs_addr, Duration::from_secs(20));
     std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 4));
 
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let total_servers = Arc::new(AtomicUsize::new(servers.len()));
+    let live_servers = Arc::new(Mutex::new(servers.clone()));
 
-    let chaos_net = net.clone();
-    let chaos_server = servers[2].clone();
+    let chaos_rs = Arc::new(Mutex::new(rs));
+    let chaos_rs_clone = chaos_rs.clone();
+    let chaos_vs = vs_addr.clone();
+    let chaos_live = live_servers.clone();
+    let chaos_total = total_servers.clone();
     let stop_clone = stop_flag.clone();
     let chaos = std::thread::spawn(move || {
-        let mut crashed = false;
         while !stop_clone.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 10));
-            if !crashed {
-                chaos_net.deregister(&chaos_server);
-                crashed = true;
+            if stop_clone.load(Ordering::Relaxed) {
+                break;
             }
+
+            let mut live = chaos_live.lock().unwrap();
+            if live.is_empty() {
+                continue;
+            }
+            let kill_idx = chaos_total.load(Ordering::Relaxed) % live.len();
+            let to_kill = live.remove(kill_idx);
+
+            let n = chaos_total.fetch_add(1, Ordering::Relaxed) + 1;
+            let new_addr = server_addr(n);
+
+            {
+                let mut rs_guard = chaos_rs_clone.lock().unwrap();
+                rs_guard.remove_node(&to_kill);
+                rs_guard.add_node_running(
+                    new_addr.clone(),
+                    PBServer::new(new_addr.clone(), chaos_vs.clone()),
+                );
+            }
+
+            live.push(new_addr);
         }
     });
 
-    const N_OPS: u64 = 8;
-    let client_handles: Vec<_> = (1usize..=1)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client_live = live_servers.clone();
+    let client_handles: Vec<_> = (1usize..=3)
         .map(|t| {
             let net_clone = net.clone();
-            let servers_clone = servers.clone();
+            let live_clone = client_live.clone();
+            let deadline_clone = deadline;
             std::thread::spawn(move || {
                 let bridge = ClientBridge::new(net_clone, client_addr(t));
-                for seq in 1u64..=N_OPS {
-                    let key = format!("t{}k{}", t, seq);
-                    let val = format!("t{}v{}", t, seq);
+                let mut seq = 1u64;
+                while Instant::now() < deadline_clone {
+                    let current_servers = live_clone.lock().unwrap().clone();
                     let r = pb_send_and_await(
                         &bridge,
-                        &servers_clone,
+                        &current_servers,
                         seq,
-                        KvCommand::Put { key, value: val },
+                        KvCommand::Put {
+                            key: format!("t{}k{}", t, seq),
+                            value: format!("t{}v{}", t, seq),
+                        },
                         Duration::from_secs(20),
                     );
-                    assert_eq!(r, KvResult::Ok, "thread {} seq {} failed (unreliable)", t, seq);
+                    assert_eq!(
+                        r,
+                        KvResult::Ok,
+                        "thread {} seq {} failed (unreliable)",
+                        t,
+                        seq
+                    );
+                    seq += 1;
                 }
             })
         })
@@ -1926,7 +2131,7 @@ fn test28_repeated_crashes_unreliable() {
     }
     stop_flag.store(true, Ordering::Relaxed);
     chaos.join().expect("chaos thread panicked");
-    rs.stop();
+    chaos_rs.lock().unwrap().stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,30 +2179,63 @@ fn test19_multiple_failures_search() {
 
     // client1 appends "x" → expects result "x"
     let workload_c1 = vec![(
-        KvCommand::Append { key: "foo".into(), value: "x".into() },
+        KvCommand::Append {
+            key: "foo".into(),
+            value: "x".into(),
+        },
         KvResult::Ok,
     )];
     // client2 appends "y" → expects result "xy" (after client1's append)
     let workload_c2 = vec![(
-        KvCommand::Append { key: "foo".into(), value: "y".into() },
+        KvCommand::Append {
+            key: "foo".into(),
+            value: "y".into(),
+        },
         KvResult::Ok,
     )];
 
     let nodes: Vec<(Address, NodeBox)> = vec![
-        (vs_addr.clone(), NodeBox::new(ViewServer::new(vs_addr.clone()))),
-        (s1.clone(),      NodeBox::new(PBServer::new(s1.clone(), vs_addr.clone()))),
-        (s2.clone(),      NodeBox::new(PBServer::new(s2.clone(), vs_addr.clone()))),
-        (c1.clone(),      NodeBox::new(SearchPBClient::new(c1, vs_addr.clone(), workload_c1))),
-        (c2.clone(),      NodeBox::new(SearchPBClient::new(c2, vs_addr.clone(), workload_c2))),
+        (
+            vs_addr.clone(),
+            NodeBox::new(ViewServer::new(vs_addr.clone())),
+        ),
+        (
+            s1.clone(),
+            NodeBox::new(PBServer::new(s1.clone(), vs_addr.clone())),
+        ),
+        (
+            s2.clone(),
+            NodeBox::new(PBServer::new(s2.clone(), vs_addr.clone())),
+        ),
+        (
+            c1.clone(),
+            NodeBox::new(SearchPBClient::new(c1, vs_addr.clone(), workload_c1)),
+        ),
+        (
+            c2.clone(),
+            NodeBox::new(SearchPBClient::new(c2, vs_addr.clone(), workload_c2)),
+        ),
     ];
 
     let initial = SearchState::new(nodes);
-    let result = run_search(SearchConfig {
+
+    // Warm-start: advance to view 2 with primary=s1, backup=s2.
+    let warmed = init_view(
         initial,
+        &vs_addr,
+        &s1,
+        Some(&s2),
+        &[s1.clone(), s2.clone()],
+        1000,
+    );
+
+    let result = run_search(SearchConfig {
+        initial: warmed,
         invariants: vec![results_ok()],
-        max_depth: Some(2),
-        use_dfs: true,
-        prune: vec![clients_done(), search_work_too_large(8, 8)],
+        max_depth: Some(20),
+        strategy: SearchStrategy::RandomDfs,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(30)),
     });
     assert_no_violation!(result);
 }
@@ -2018,31 +2256,77 @@ fn test20_random_search() {
     let c2 = client_addr(2);
 
     let workload_c1 = vec![
-        (KvCommand::Append { key: "foo".into(), value: "w".into() }, KvResult::Ok),
-        (KvCommand::Append { key: "foo".into(), value: "x".into() }, KvResult::Ok),
+        (
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "w".into(),
+            },
+            KvResult::Ok,
+        ),
+        (
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "x".into(),
+            },
+            KvResult::Ok,
+        ),
     ];
     let workload_c2 = vec![
-        (KvCommand::Append { key: "foo".into(), value: "y".into() }, KvResult::Ok),
-        (KvCommand::Append { key: "foo".into(), value: "z".into() }, KvResult::Ok),
+        (
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "y".into(),
+            },
+            KvResult::Ok,
+        ),
+        (
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "z".into(),
+            },
+            KvResult::Ok,
+        ),
     ];
 
-    let mut nodes: Vec<(Address, NodeBox)> = vec![
-        (vs_addr.clone(), NodeBox::new(ViewServer::new(vs_addr.clone()))),
-    ];
+    let mut nodes: Vec<(Address, NodeBox)> = vec![(
+        vs_addr.clone(),
+        NodeBox::new(ViewServer::new(vs_addr.clone())),
+    )];
     for i in 1..=3 {
         let s = server_addr(i);
-        nodes.push((s.clone(), NodeBox::new(PBServer::new(s.clone(), vs_addr.clone()))));
+        nodes.push((
+            s.clone(),
+            NodeBox::new(PBServer::new(s.clone(), vs_addr.clone())),
+        ));
     }
-    nodes.push((c1.clone(), NodeBox::new(SearchPBClient::new(c1, vs_addr.clone(), workload_c1))));
-    nodes.push((c2.clone(), NodeBox::new(SearchPBClient::new(c2, vs_addr.clone(), workload_c2))));
+    nodes.push((
+        c1.clone(),
+        NodeBox::new(SearchPBClient::new(c1, vs_addr.clone(), workload_c1)),
+    ));
+    nodes.push((
+        c2.clone(),
+        NodeBox::new(SearchPBClient::new(c2, vs_addr.clone(), workload_c2)),
+    ));
 
     let initial = SearchState::new(nodes);
+
+    let s1 = server_addr(1);
+    let s2 = server_addr(2);
+    let s3 = server_addr(3);
+    let all_servers = [s1.clone(), s2.clone(), s3.clone()];
+    // Warm-start: advance to view 2 with primary=s1, backup=s2.
+    let warmed = init_view(initial, &vs_addr, &s1, Some(&s2), &all_servers, 1000);
+
     let result = run_search(SearchConfig {
-        initial,
+        initial: warmed,
         invariants: vec![results_ok()],
-        max_depth: Some(4),
-        use_dfs: true,
-        prune: vec![clients_done(), search_work_too_large(12, 12)],
+        // Java uses maxDepth(1000) and maxTimeSecs(45). Random DFS (probe-based,
+        // matching Java's RandomDFS) uses O(depth) memory per probe — no visited
+        // set, no OOM risk at depth 1000.
+        max_depth: Some(1000),
+        strategy: SearchStrategy::RandomDfs,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(45)),
     });
     assert_no_violation!(result);
 }
@@ -2056,7 +2340,10 @@ fn test_kvstore_basic_ops() {
     use lab2::KVStore;
     let mut store = KVStore::new();
     assert_eq!(
-        store.execute(KvCommand::Put { key: "k".into(), value: "v".into() }),
+        store.execute(KvCommand::Put {
+            key: "k".into(),
+            value: "v".into()
+        }),
         KvResult::Ok
     );
     assert_eq!(
@@ -2064,7 +2351,9 @@ fn test_kvstore_basic_ops() {
         KvResult::Value(Some("v".into()))
     );
     assert_eq!(
-        store.execute(KvCommand::Get { key: "missing".into() }),
+        store.execute(KvCommand::Get {
+            key: "missing".into()
+        }),
         KvResult::Value(None)
     );
 }
@@ -2077,7 +2366,10 @@ fn test_amo_deduplication() {
     let cmd = AMOCommand {
         client: client.clone(),
         seq_num: 1,
-        command: KvCommand::Put { key: "k".into(), value: "v".into() },
+        command: KvCommand::Put {
+            key: "k".into(),
+            value: "v".into(),
+        },
     };
     let result1 = amo.execute(cmd.clone());
     let result2 = amo.execute(cmd.clone());

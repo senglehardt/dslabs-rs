@@ -16,7 +16,6 @@ use serde_json;
 
 use crate::network::{Delivery, Network};
 
-
 // Type alias for the timer heap to avoid complex type annotations
 type TimerHeap = BinaryHeap<Reverse<(Instant, String, u64, u64)>>;
 // ---------------------------------------------------------------------------
@@ -262,6 +261,53 @@ impl RunState {
     /// Returns `true` if nodes are currently running.
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// Remove a running node: deregister its inbox from the network and join its
+    /// thread. The node's thread will exit once its inbox is disconnected.
+    ///
+    /// This is the Rust equivalent of Java's `runState.removeNode(addr)` used in
+    /// crash-restart tests.
+    ///
+    /// # Panics
+    /// Panics if not currently running.
+    pub fn remove_node(&mut self, addr: &Address) {
+        assert!(self.running, "Cannot remove nodes when not running");
+        self.network.deregister(addr);
+        let idx = self.threads.iter().position(|t| &t.addr == addr);
+        if let Some(i) = idx {
+            let t = self.threads.remove(i);
+            if let Err(e) = t.handle.join() {
+                log::error!("Node thread {:?} panicked during remove: {:?}", addr, e);
+            }
+        }
+    }
+
+    /// Add a new node and immediately start it in its own thread while the
+    /// system is already running. The node gets a fresh inbox and is initialized
+    /// before entering the event loop.
+    ///
+    /// This is the Rust equivalent of Java's `runState.addServer(server(n))` used
+    /// in crash-restart tests to bring up a fresh replacement server.
+    ///
+    /// # Panics
+    /// Panics if not currently running, or if `addr` is already registered.
+    pub fn add_node_running<N: Node + Send + 'static>(&mut self, addr: Address, node: N) {
+        assert!(
+            self.running,
+            "Use add_node() before start() when not running"
+        );
+        let mut boxed: Box<dyn AnyNode> = Box::new(NodeRunner::new(node));
+        let net = self.network.clone();
+        let rx = net.register(addr.clone());
+        let thread_addr = addr.clone();
+        let handle = thread::Builder::new()
+            .name(format!("node-{}", addr))
+            .spawn(move || {
+                node_thread_loop(boxed.as_mut(), &net, &thread_addr, rx);
+            })
+            .expect("failed to spawn node thread");
+        self.threads.push(RunningThread { addr, handle });
     }
 }
 

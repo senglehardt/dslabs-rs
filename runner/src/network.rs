@@ -40,6 +40,10 @@ struct NetworkInner {
     partitions: Vec<(HashSet<Address>, HashSet<Address>)>,
     /// Count of messages successfully delivered to each address (not dropped, not partitioned).
     messages_received: HashMap<Address, u64>,
+    /// Addresses exempt from drop-rate fault injection. Traffic to or from a
+    /// reliable node bypasses `should_drop()` (but is still subject to partitions).
+    /// Mirrors Java's `nodeUnreliable(addr, false)` semantics.
+    reliable_nodes: HashSet<Address>,
 }
 
 impl NetworkInner {
@@ -91,6 +95,7 @@ impl Network {
                 drop_counter: 0,
                 partitions: Vec::new(),
                 messages_received: HashMap::new(),
+                reliable_nodes: HashSet::new(),
             })),
         }
     }
@@ -123,9 +128,11 @@ impl Network {
         if inner.is_partitioned(&from, &to) {
             return;
         }
-        // Fault injection: check drop rate
-        if inner.should_drop() {
-            return;
+        // Fault injection: check drop rate (exempt reliable nodes)
+        if !inner.reliable_nodes.contains(&from) && !inner.reliable_nodes.contains(&to) {
+            if inner.should_drop() {
+                return;
+            }
         }
         if let Some(tx) = inner.senders.get(&to) {
             // Silently drop on full or disconnected channel
@@ -174,7 +181,10 @@ impl Network {
     /// # Panics
     /// Panics if `rate` is not in `[0.0, 1.0]`.
     pub fn set_drop_rate(&self, rate: f64) {
-        assert!((0.0..=1.0).contains(&rate), "drop rate must be in [0.0, 1.0]");
+        assert!(
+            (0.0..=1.0).contains(&rate),
+            "drop rate must be in [0.0, 1.0]"
+        );
         let pct = (rate * 100.0).round() as u64;
         let mut inner = self.inner.lock().unwrap();
         inner.drop_rate_pct = pct;
@@ -210,6 +220,19 @@ impl Network {
     pub fn reset_message_counts(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.messages_received.clear();
+    }
+
+    /// Mark a node address as reliable (exempt from drop-rate fault injection).
+    ///
+    /// Traffic to or from a reliable node will never be dropped by `should_drop()`,
+    /// though partitions still apply. This mirrors Java's `nodeUnreliable(addr, false)`.
+    pub fn set_node_reliable(&self, addr: &Address, reliable: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if reliable {
+            inner.reliable_nodes.insert(addr.clone());
+        } else {
+            inner.reliable_nodes.remove(addr);
+        }
     }
 }
 
@@ -427,8 +450,14 @@ mod tests {
         net.send(a.clone(), b.clone(), "a_to_b".to_string());
         net.send(b.clone(), a.clone(), "b_to_a".to_string());
 
-        assert!(rx_b.try_recv().is_err(), "a->b should be blocked by partition");
-        assert!(rx_a.try_recv().is_err(), "b->a should be blocked by partition");
+        assert!(
+            rx_b.try_recv().is_err(),
+            "a->b should be blocked by partition"
+        );
+        assert!(
+            rx_a.try_recv().is_err(),
+            "b->a should be blocked by partition"
+        );
     }
 
     #[test]

@@ -13,11 +13,12 @@
 use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, assert_space_exhausted, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
-use framework::{Address, Client, Node, Out};
-use lab1::{
-    AMOCommand, Msg, Request, SimpleClient, SimpleServer, TimerMsg,
+use checker::{
+    assert_no_violation, assert_space_exhausted, run_search, KvCommand, KvResult, SearchConfig,
+    SearchStrategy, StatePredicate,
 };
+use framework::{Address, Client, Node, Out};
+use lab1::{AMOCommand, Msg, Request, SimpleClient, SimpleServer, TimerMsg};
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
 
@@ -303,7 +304,9 @@ macro_rules! assert_goal_found {
                 // Goal found — clients reached done state. ✓
             }
             checker::search::SearchResult::Exhausted { .. } => {
-                panic!("Liveness check failed: state space exhausted but no client ever finished. ",);
+                panic!(
+                    "Liveness check failed: state space exhausted but no client ever finished. ",
+                );
             }
             checker::search::SearchResult::InvariantViolation {
                 violated_invariant,
@@ -329,7 +332,7 @@ macro_rules! assert_goal_found {
 /// sorts the observed final strings by length, and verifies each shorter
 /// result is a prefix of every longer result. This is the Rust port of
 /// Java's APPENDS_LINEARIZABLE predicate from KVStoreWorkload.
-fn appends_linearizable(key: &'static str) -> StatePredicate<SearchState> {
+fn appends_linearizable(_key: &'static str) -> StatePredicate<SearchState> {
     StatePredicate::new("appends linearizable", move |s: &SearchState| {
         // Collect all final Get results observed by any client for this key.
         // We look at clients whose last command was Get and which have a result.
@@ -438,14 +441,25 @@ fn test_kvstore_basic_ops() {
         "Append to missing key should return Ok"
     );
     assert_eq!(
-        store.execute(KvCommand::Get { key: "new_key".into() }),
+        store.execute(KvCommand::Get {
+            key: "new_key".into()
+        }),
         KvResult::Value(Some("hello".into())),
         "Get after Append-to-missing-key should return appended value"
     );
     // Sequential appends accumulate.
-    store.execute(KvCommand::Append { key: "acc".into(), value: "a".into() });
-    store.execute(KvCommand::Append { key: "acc".into(), value: "b".into() });
-    store.execute(KvCommand::Append { key: "acc".into(), value: "c".into() });
+    store.execute(KvCommand::Append {
+        key: "acc".into(),
+        value: "a".into(),
+    });
+    store.execute(KvCommand::Append {
+        key: "acc".into(),
+        value: "b".into(),
+    });
+    store.execute(KvCommand::Append {
+        key: "acc".into(),
+        value: "c".into(),
+    });
     assert_eq!(
         store.execute(KvCommand::Get { key: "acc".into() }),
         KvResult::Value(Some("abc".into())),
@@ -453,7 +467,10 @@ fn test_kvstore_basic_ops() {
     );
     // Put overwrites accumulated value.
     assert_eq!(
-        store.execute(KvCommand::Put { key: "acc".into(), value: "reset".into() }),
+        store.execute(KvCommand::Put {
+            key: "acc".into(),
+            value: "reset".into()
+        }),
         KvResult::Ok
     );
     assert_eq!(
@@ -874,8 +891,9 @@ fn test10_single_client_put_append_get_search() {
         initial: make_search_state(1, cmds.clone(), expected.clone()),
         invariants: vec![results_ok()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -899,8 +917,9 @@ fn test10_single_client_put_append_get_search() {
         initial: make_search_state(1, cmds.clone(), expected.clone()),
         invariants: vec![no_timer_armed_after_done],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result2);
 
@@ -928,8 +947,9 @@ fn test10_single_client_put_append_get_search() {
         initial: make_search_state(1, cmds, expected),
         invariants: vec![timer_set],
         max_depth: Some(10),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result3);
 
@@ -943,8 +963,14 @@ fn test10_single_client_put_append_get_search() {
         initial: make_search_state(
             1,
             vec![
-                KvCommand::Put { key: "foo".into(), value: "bar".into() },
-                KvCommand::Append { key: "foo".into(), value: "2".into() },
+                KvCommand::Put {
+                    key: "foo".into(),
+                    value: "bar".into(),
+                },
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "2".into(),
+                },
                 KvCommand::Get { key: "foo".into() },
             ],
             vec![
@@ -955,8 +981,9 @@ fn test10_single_client_put_append_get_search() {
         ),
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_goal_found!(result4);
 
@@ -972,8 +999,14 @@ fn test10_single_client_put_append_get_search() {
         initial: make_search_state(
             1,
             vec![
-                KvCommand::Put { key: "foo".into(), value: "bar".into() },
-                KvCommand::Append { key: "foo".into(), value: "2".into() },
+                KvCommand::Put {
+                    key: "foo".into(),
+                    value: "bar".into(),
+                },
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "2".into(),
+                },
                 KvCommand::Get { key: "foo".into() },
             ],
             vec![
@@ -984,8 +1017,9 @@ fn test10_single_client_put_append_get_search() {
         ),
         invariants: vec![no_decisions()],
         max_depth: Some(0),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_space_exhausted!(result5);
 
@@ -1001,8 +1035,14 @@ fn test10_single_client_put_append_get_search() {
         initial: make_search_state(
             1,
             vec![
-                KvCommand::Put { key: "foo".into(), value: "bar".into() },
-                KvCommand::Append { key: "foo".into(), value: "2".into() },
+                KvCommand::Put {
+                    key: "foo".into(),
+                    value: "bar".into(),
+                },
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "2".into(),
+                },
                 KvCommand::Get { key: "foo".into() },
             ],
             vec![
@@ -1013,8 +1053,9 @@ fn test10_single_client_put_append_get_search() {
         ),
         invariants: vec![results_ok()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![clients_done_prune()],
+        max_time: None,
     });
     assert_space_exhausted!(result6);
 }
@@ -1046,8 +1087,9 @@ fn test11_single_client_append_append_get_search() {
         initial,
         invariants: vec![results_ok()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -1056,8 +1098,14 @@ fn test11_single_client_append_append_get_search() {
     let initial_live = make_search_state(
         1,
         vec![
-            KvCommand::Append { key: "k".into(), value: "a".into() },
-            KvCommand::Append { key: "k".into(), value: "b".into() },
+            KvCommand::Append {
+                key: "k".into(),
+                value: "a".into(),
+            },
+            KvCommand::Append {
+                key: "k".into(),
+                value: "b".into(),
+            },
             KvCommand::Get { key: "k".into() },
         ],
         vec![
@@ -1070,8 +1118,9 @@ fn test11_single_client_append_append_get_search() {
         initial: initial_live,
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_goal_found!(result_live);
 
@@ -1082,8 +1131,14 @@ fn test11_single_client_append_append_get_search() {
         initial: make_search_state(
             1,
             vec![
-                KvCommand::Append { key: "k".into(), value: "a".into() },
-                KvCommand::Append { key: "k".into(), value: "b".into() },
+                KvCommand::Append {
+                    key: "k".into(),
+                    value: "a".into(),
+                },
+                KvCommand::Append {
+                    key: "k".into(),
+                    value: "b".into(),
+                },
                 KvCommand::Get { key: "k".into() },
             ],
             vec![
@@ -1094,8 +1149,9 @@ fn test11_single_client_append_append_get_search() {
         ),
         invariants: vec![results_ok()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![clients_done_prune()],
+        max_time: None,
     });
     assert_space_exhausted!(result_exhausted);
 }
@@ -1113,17 +1169,15 @@ fn test12_two_clients_different_keys_search() {
             },
             KvCommand::Get { key: "k".into() },
         ],
-        vec![
-            Some(KvResult::Ok),
-            Some(KvResult::Value(Some("v".into()))),
-        ],
+        vec![Some(KvResult::Ok), Some(KvResult::Value(Some("v".into())))],
     );
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -1132,20 +1186,21 @@ fn test12_two_clients_different_keys_search() {
     let initial_live = make_search_state(
         2,
         vec![
-            KvCommand::Put { key: "k".into(), value: "v".into() },
+            KvCommand::Put {
+                key: "k".into(),
+                value: "v".into(),
+            },
             KvCommand::Get { key: "k".into() },
         ],
-        vec![
-            Some(KvResult::Ok),
-            Some(KvResult::Value(Some("v".into()))),
-        ],
+        vec![Some(KvResult::Ok), Some(KvResult::Value(Some("v".into())))],
     );
     let result_live = run_search(SearchConfig {
         initial: initial_live,
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_goal_found!(result_live);
 
@@ -1156,18 +1211,19 @@ fn test12_two_clients_different_keys_search() {
         initial: make_search_state(
             2,
             vec![
-                KvCommand::Put { key: "k".into(), value: "v".into() },
+                KvCommand::Put {
+                    key: "k".into(),
+                    value: "v".into(),
+                },
                 KvCommand::Get { key: "k".into() },
             ],
-            vec![
-                Some(KvResult::Ok),
-                Some(KvResult::Value(Some("v".into()))),
-            ],
+            vec![Some(KvResult::Ok), Some(KvResult::Value(Some("v".into())))],
         ),
         invariants: vec![results_ok()],
         max_depth: Some(50),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![clients_done_prune()],
+        max_time: None,
     });
     assert_space_exhausted!(result_exhausted);
 }
@@ -1192,18 +1248,15 @@ fn test13_two_clients_same_key_appends_search() {
                 value: "z".into(),
             },
         ],
-        vec![
-            Some(KvResult::Ok),
-            Some(KvResult::Ok),
-            Some(KvResult::Ok),
-        ],
+        vec![Some(KvResult::Ok), Some(KvResult::Ok), Some(KvResult::Ok)],
     );
     let result = run_search(SearchConfig {
         initial,
         invariants: vec![results_ok()],
         max_depth: Some(60),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -1212,22 +1265,28 @@ fn test13_two_clients_same_key_appends_search() {
     let initial_live = make_search_state(
         2,
         vec![
-            KvCommand::Append { key: "foo".into(), value: "x".into() },
-            KvCommand::Append { key: "foo".into(), value: "y".into() },
-            KvCommand::Append { key: "foo".into(), value: "z".into() },
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "x".into(),
+            },
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "y".into(),
+            },
+            KvCommand::Append {
+                key: "foo".into(),
+                value: "z".into(),
+            },
         ],
-        vec![
-            Some(KvResult::Ok),
-            Some(KvResult::Ok),
-            Some(KvResult::Ok),
-        ],
+        vec![Some(KvResult::Ok), Some(KvResult::Ok), Some(KvResult::Ok)],
     );
     let result_live = run_search(SearchConfig {
         initial: initial_live,
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(60),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_goal_found!(result_live);
 
@@ -1239,20 +1298,26 @@ fn test13_two_clients_same_key_appends_search() {
         initial: make_search_state(
             2,
             vec![
-                KvCommand::Append { key: "foo".into(), value: "x".into() },
-                KvCommand::Append { key: "foo".into(), value: "y".into() },
-                KvCommand::Append { key: "foo".into(), value: "z".into() },
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "x".into(),
+                },
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "y".into(),
+                },
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "z".into(),
+                },
             ],
-            vec![
-                Some(KvResult::Ok),
-                Some(KvResult::Ok),
-                Some(KvResult::Ok),
-            ],
+            vec![Some(KvResult::Ok), Some(KvResult::Ok), Some(KvResult::Ok)],
         ),
         invariants: vec![results_ok(), appends_linearizable("foo")],
         max_depth: Some(60),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![clients_done_prune()],
+        max_time: None,
     });
     assert_space_exhausted!(result_exhausted);
 }
@@ -1287,8 +1352,9 @@ fn test14_multi_command_bfs() {
         initial,
         invariants: vec![results_ok()],
         max_depth: Some(40),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1323,8 +1389,9 @@ fn test15_multi_command_dfs() {
         initial,
         invariants: vec![results_ok()],
         max_depth: Some(100),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1361,8 +1428,9 @@ fn test16_two_client_dfs() {
         initial,
         invariants: vec![results_ok()],
         max_depth: Some(100),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1435,8 +1503,8 @@ fn test05_garbage_collection() {
         .collect();
 
     // Track cumulative expected append results per (client, key).
-    let mut expected: std::collections::HashMap<(usize, usize), String>
-        = std::collections::HashMap::new();
+    let mut expected: std::collections::HashMap<(usize, usize), String> =
+        std::collections::HashMap::new();
 
     let mut seq_per_client = vec![1u64; NUM_CLIENTS + 1]; // index 1..=NUM_CLIENTS
 
@@ -1451,7 +1519,10 @@ fn test05_garbage_collection() {
                 let r = send_and_await(
                     &bridges[c - 1],
                     seq,
-                    KvCommand::Append { key: k.clone(), value: v.clone() },
+                    KvCommand::Append {
+                        key: k.clone(),
+                        value: v.clone(),
+                    },
                     Duration::from_secs(5),
                 );
                 let cumulative = {
@@ -1463,7 +1534,9 @@ fn test05_garbage_collection() {
                     r,
                     KvResult::Ok,
                     "Append failed at iter {} key {} client {}",
-                    _iter, key, c
+                    _iter,
+                    key,
+                    c
                 );
                 let _ = cumulative; // expected would need Get to verify full value
             }
@@ -1479,10 +1552,19 @@ fn test05_garbage_collection() {
             let r = send_and_await(
                 &bridges[c - 1],
                 seq,
-                KvCommand::Put { key: k.clone(), value: String::new() },
+                KvCommand::Put {
+                    key: k.clone(),
+                    value: String::new(),
+                },
                 Duration::from_secs(5),
             );
-            assert_eq!(r, KvResult::Ok, "Put empty failed for key {} client {}", key, c);
+            assert_eq!(
+                r,
+                KvResult::Ok,
+                "Put empty failed for key {} client {}",
+                key,
+                c
+            );
         }
     }
 
@@ -1503,7 +1585,8 @@ fn test05_garbage_collection() {
                 r,
                 KvResult::Value(Some(String::new())),
                 "Expected empty string for key {} client {} after GC",
-                key, c
+                key,
+                c
             );
             reader_seq += 1;
         }
@@ -1567,8 +1650,9 @@ fn test18_random_search_infinite_workloads() {
         initial: make_search_state(1, cmds_1client.clone(), expected_1client.clone()),
         invariants: vec![results_ok()],
         max_depth: Some(40),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result_bfs);
 
@@ -1578,8 +1662,9 @@ fn test18_random_search_infinite_workloads() {
         initial: make_search_state(1, cmds_1client.clone(), expected_1client.clone()),
         invariants: vec![results_ok()],
         max_depth: Some(200),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result_dfs1);
 
@@ -1616,8 +1701,9 @@ fn test18_random_search_infinite_workloads() {
         initial: make_search_state(2, cmds_2client, expected_2client),
         invariants: vec![results_ok()],
         max_depth: Some(200),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result_dfs2);
 }

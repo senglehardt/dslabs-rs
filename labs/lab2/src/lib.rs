@@ -492,7 +492,7 @@ impl Node for ViewServer {
                         );
                     }
                 }
-            } else if self.backup_missed_ping_check_timer() {
+            } else if self.backup_missed_ping_check_timer() && self.primary_has_current_view() {
                 self.advance_view(
                     self.current_view.primary.clone(),
                     self.get_idle_server().cloned(),

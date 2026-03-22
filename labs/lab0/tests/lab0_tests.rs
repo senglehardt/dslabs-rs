@@ -15,12 +15,9 @@
 use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, run_search, SearchConfig};
+use checker::{assert_no_violation, run_search, SearchConfig, SearchStrategy};
 use framework::{Address, Application, Client, Node, Out};
-use lab0::{
-    Msg, Ping, PingApplication, PingClient, PingRequest, PingServer, Pong,
-    TimerMsg,
-};
+use lab0::{Msg, Ping, PingApplication, PingClient, PingRequest, PingServer, Pong, TimerMsg};
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
 
@@ -216,7 +213,6 @@ fn make_search_state(pings: Vec<Ping>) -> SearchState {
     ])
 }
 
-
 // ---------------------------------------------------------------------------
 // Unit tests (no student implementation required)
 // ---------------------------------------------------------------------------
@@ -302,11 +298,7 @@ fn test03_messages_dropped() {
     let bridge = ClientBridge::new(net.clone(), client_addr(1));
     for i in 1u32..=20 {
         let payload = format!("ping-dropped-{}", i);
-        let pong = ping_and_await(
-            &bridge,
-            Ping(payload.clone()),
-            Duration::from_secs(20),
-        );
+        let pong = ping_and_await(&bridge, Ping(payload.clone()), Duration::from_secs(20));
         assert_eq!(pong, Pong(payload));
     }
 
@@ -356,8 +348,9 @@ fn test04_ping_search() {
         initial: make_search_state(pings.clone()),
         invariants: vec![results_ok],
         max_depth: Some(60),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -382,8 +375,9 @@ fn test04_ping_search() {
         initial: make_search_state(pings.clone()),
         invariants: vec![no_timer_armed_after_done],
         max_depth: Some(60),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result2);
 
@@ -404,8 +398,8 @@ fn test04_ping_search() {
                     // set: if done==true OR a result has been received, a ping was
                     // issued and the flag must be true.
                     .map_or(true, |c| {
-                        let issued_at_least_one = c.done || c.inner.result.is_some()
-                            || c.inner.pending_ping.is_some();
+                        let issued_at_least_one =
+                            c.done || c.inner.result.is_some() || c.inner.pending_ping.is_some();
                         !issued_at_least_one || c.timer_set_in_send_command
                     })
             })
@@ -415,8 +409,9 @@ fn test04_ping_search() {
         initial: make_search_state(pings),
         invariants: vec![timer_set],
         max_depth: Some(10),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result3);
 }
