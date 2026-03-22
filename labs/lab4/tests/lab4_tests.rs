@@ -44,43 +44,6 @@ type SmMsg = lab3::GenericMsg<ShardMasterCommand, ShardMasterResult>;
 type SmServer = lab3::GenericPaxosServer<lab4::ShardMaster>;
 
 // ---------------------------------------------------------------------------
-// Search-test label helper (bypasses libtest output capture)
-// ---------------------------------------------------------------------------
-
-/// Prints a blue `[ SEARCH ]` label directly to the terminal so it is visible
-/// even when the test harness captures stdout/stderr.
-#[allow(dead_code)]
-fn print_search_label(strategy: &str, test_name: &str) {
-    use std::io::Write;
-    let msg = format!("\x1b[34m[ SEARCH ]\x1b[0m {test_name} ({strategy})\n");
-    #[cfg(unix)]
-    {
-        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-            let _ = tty.write_all(msg.as_bytes());
-            return;
-        }
-    }
-    // Fallback: write directly to stdout fd, which also bypasses libtest capture.
-    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
-}
-
-/// Prints a blue `[  RUN   ]` label directly to the terminal so it is visible
-/// even when the test harness captures stdout/stderr.
-#[allow(dead_code)]
-fn print_run_label(test_name: &str) {
-    use std::io::Write;
-    let msg = format!("\x1b[34m[  RUN   ]\x1b[0m {test_name}\n");
-    #[cfg(unix)]
-    {
-        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-            let _ = tty.write_all(msg.as_bytes());
-            return;
-        }
-    }
-    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -168,7 +131,6 @@ fn unwrap_config(result: ShardMasterResult) -> ShardConfig {
 // ---------------------------------------------------------------------------
 
 fn test00_skeleton_compiles() {
-    print_run_label("00_skeleton_compiles");
     let addr = Address::new("s1");
     let sm_addr = Address::new("sm1");
     let server = ShardStoreServer::new(
@@ -188,25 +150,19 @@ fn test00_skeleton_compiles() {
 // ---------------------------------------------------------------------------
 
 /// test01: Query before any Join → Error
-
 fn test01_query_before_join_returns_error() {
-    print_run_label("01_query_before_join_returns_error");
     let mut sm = sm();
     assert_eq!(query_latest(&mut sm), ShardMasterResult::Error);
 }
 
 /// test01b: Query by config_num before any Join → Error
-
 fn test01b_query_by_num_before_join_returns_error() {
-    print_run_label("01b_query_by_num_before_join_returns_error");
     let mut sm = sm();
     assert_eq!(query_num(&mut sm, 0), ShardMasterResult::Error);
 }
 
 /// test02: Single Join → Ok, then Query → Config with all shards assigned to that group
-
 fn test02_single_join_all_shards_assigned() {
-    print_run_label("02_single_join_all_shards_assigned");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
 
@@ -219,34 +175,26 @@ fn test02_single_join_all_shards_assigned() {
 }
 
 /// test03: Joining the same group twice → second Join returns Error
-
 fn test03_duplicate_join_returns_error() {
-    print_run_label("03_duplicate_join_returns_error");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Error);
 }
 
 /// test04: Leave a group that doesn't exist → Error
-
 fn test04_leave_nonexistent_returns_error() {
-    print_run_label("04_leave_nonexistent_returns_error");
     let mut sm = sm();
     assert_eq!(leave(&mut sm, 1), ShardMasterResult::Error);
 }
 
 /// test04b: Leave from empty shard master → Error
-
 fn test04b_leave_empty_returns_error() {
-    print_run_label("04b_leave_empty_returns_error");
     let mut sm = sm();
     assert_eq!(leave(&mut sm, 99), ShardMasterResult::Error);
 }
 
 /// test05: Two groups joined → shards balanced between them
-
 fn test05_two_groups_shards_balanced() {
-    print_run_label("05_two_groups_shards_balanced");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok);
@@ -258,9 +206,7 @@ fn test05_two_groups_shards_balanced() {
 }
 
 /// test06: Three groups joined → shards balanced
-
 fn test06_three_groups_shards_balanced() {
-    print_run_label("06_three_groups_shards_balanced");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok);
@@ -272,9 +218,7 @@ fn test06_three_groups_shards_balanced() {
 }
 
 /// test07: Leave → remaining group(s) get all shards
-
 fn test07_leave_shards_redistributed() {
-    print_run_label("07_leave_shards_redistributed");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok);
@@ -288,9 +232,7 @@ fn test07_leave_shards_redistributed() {
 }
 
 /// test08: Move a shard to another group → correct
-
 fn test08_move_shard() {
-    print_run_label("08_move_shard");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok);
@@ -315,9 +257,7 @@ fn test08_move_shard() {
 }
 
 /// test09: Move a shard already owned by the target group → Error
-
 fn test09_move_same_group_returns_error() {
-    print_run_label("09_move_same_group_returns_error");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
 
@@ -333,9 +273,7 @@ fn test09_move_same_group_returns_error() {
 }
 
 /// test10: Move to a nonexistent group → Error
-
 fn test10_move_nonexistent_group_returns_error() {
-    print_run_label("10_move_nonexistent_group_returns_error");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
 
@@ -350,9 +288,7 @@ fn test10_move_nonexistent_group_returns_error() {
 }
 
 /// test11: Historical Query returns old configs
-
 fn test11_historical_queries() {
-    print_run_label("11_historical_queries");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok); // config 0
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok); // config 1
@@ -373,9 +309,7 @@ fn test11_historical_queries() {
 }
 
 /// test12: Config numbers are monotonically increasing
-
 fn test12_config_numbers_monotonic() {
-    print_run_label("12_config_numbers_monotonic");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok);
@@ -392,9 +326,7 @@ fn test12_config_numbers_monotonic() {
 }
 
 /// test12b: Leave then rejoin → all shards still covered and balanced
-
 fn test12b_leave_then_rejoin() {
-    print_run_label("12b_leave_then_rejoin");
     let mut sm = sm();
     assert_eq!(join(&mut sm, 1), ShardMasterResult::Ok);
     assert_eq!(join(&mut sm, 2), ShardMasterResult::Ok);
@@ -419,14 +351,12 @@ fn test12b_leave_then_rejoin() {
 // ---------------------------------------------------------------------------
 
 fn test_key_to_shard_trailing_digits() {
-    print_run_label("key_to_shard_trailing_digits");
     assert_eq!(key_to_shard("key-1", 10), 1);
     assert_eq!(key_to_shard("key-10", 10), 10);
     assert_eq!(key_to_shard("key-11", 10), 1);
 }
 
 fn test_key_to_shard_range() {
-    print_run_label("key_to_shard_range");
     for i in 0..50u32 {
         let key = format!("key{}", i);
         let shard = key_to_shard(&key, 10);
@@ -455,7 +385,6 @@ fn test_key_to_shard_range() {
 /// verify invariants hold throughout.
 
 fn test13_shardmaster_invariants_exhaustive() {
-    print_run_label("13_shardmaster_invariants_exhaustive");
     // Enumerate all orderings of [Join(1), Join(2), Join(3), Leave(1), Leave(2)]
     // applied to a fresh ShardMaster. After each command that returns Ok,
     // verify: all shards are covered and assignment is balanced.
@@ -694,9 +623,7 @@ fn ss_send_and_await(
 /// test_ss_01: Single group, basic workload.
 ///
 /// Java: `ShardStorePart1Test.test01Basic`
-
 fn test_ss_01_basic() {
-    print_run_label("ss_01_basic");
     let num_shards = 10u32;
     let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 1, 3, num_shards);
     rs.start();
@@ -737,9 +664,7 @@ fn test_ss_01_basic() {
 /// test_ss_02: Multi-group join/leave.
 ///
 /// Java: `ShardStorePart1Test.test02JoinLeave`
-
 fn test_ss_02_join_leave() {
-    print_run_label("ss_02_join_leave");
     let num_shards = 10u32;
     let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     rs.start();
@@ -790,9 +715,7 @@ fn test_ss_02_join_leave() {
 /// test_ss_03: Shards move when a new group joins.
 ///
 /// Java: `ShardStorePart1Test.test03ShardsMoveOnJoin`
-
 fn test_ss_03_shards_move_on_join() {
-    print_run_label("ss_03_shards_move_on_join");
     // 2 groups, 100 shards. Start group 1 only, put 100 keys.
     // Then join group 2.  Half the shards move to group 2.
     // Verify all 100 keys are still readable (shard migration worked).
@@ -846,9 +769,7 @@ fn test_ss_03_shards_move_on_join() {
 /// test_ss_04: Shards move when explicitly moved by ShardMaster.
 ///
 /// Java: `ShardStorePart1Test.test04ShardsMoveOnMove`
-
 fn test_ss_04_shards_move_on_move() {
-    print_run_label("ss_04_shards_move_on_move");
     // 2 groups, 100 shards. Put keys into group 1.
     // Explicitly move specific shards to group 2 via ShardMaster.
     // Verify all keys are still reachable after shard migration.
@@ -903,9 +824,7 @@ fn test_ss_04_shards_move_on_move() {
 /// test_ss_05: Progress with majority of servers in each group.
 ///
 /// Java: `ShardStorePart1Test.test05ProgressWithMajorities`
-
 fn test_ss_05_progress_with_majorities() {
-    print_run_label("ss_05_progress_with_majorities");
     // 3 groups, 3 servers each, 3 shard masters.
     // Partition one server per group (minority) and one shard master.
     // Verify a simple put/get workload still completes (majorities are live).
@@ -975,9 +894,7 @@ fn test_ss_05_progress_with_majorities() {
 /// test_ss_06: Repeated group partitioning under client load.
 ///
 /// Java: `ShardStorePart1Test.test06RepeatedPartitioning`
-
 fn test_ss_06_repeated_partitioning() {
-    print_run_label("ss_06_repeated_partitioning");
     let num_shards = 10u32;
     let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     rs.start();
@@ -1053,9 +970,7 @@ fn test_ss_06_repeated_partitioning() {
 /// test_ss_07: Repeated shard movement under client load.
 ///
 /// Java: `ShardStorePart1Test.test07ConstantMovement`
-
 fn test_ss_07_constant_movement() {
-    print_run_label("ss_07_constant_movement");
     // This test verifies that concurrent clients can make progress for 50s
     // while the student's ShardStoreServer internally drives shard movement
     // (e.g., via periodic ShardMaster queries and redistribution).
@@ -1119,9 +1034,7 @@ fn test_ss_07_constant_movement() {
 /// test_ss_08: Multi-group join/leave with unreliable network.
 ///
 /// Java: `ShardStorePart1Test.test08JoinLeaveUnreliable`
-
 fn test_ss_08_join_leave_unreliable() {
-    print_run_label("ss_08_join_leave_unreliable");
     // Same workload as test_ss_02 (30-key put+get across 3 groups)
     // but with a 20% message drop rate already set before start.
     let num_shards = 10u32;
@@ -1171,9 +1084,7 @@ fn test_ss_08_join_leave_unreliable() {
 /// test_ss_09: Repeated shard movement with unreliable network.
 ///
 /// Java: `ShardStorePart1Test.test09ConstantMovementUnreliable`
-
 fn test_ss_09_constant_movement_unreliable() {
-    print_run_label("ss_09_constant_movement_unreliable");
     // Same workload as test_ss_07 (5 client threads, 50s) but with
     // a 20% message drop rate applied before start.
     let num_shards = 10u32;
@@ -1738,9 +1649,7 @@ fn random_search(num_servers_per_group: usize) {
 ///
 /// Tests that after joining one group, a single client can complete a
 /// Put+Get workload under all possible message/timer orderings (BFS).
-
 fn test_ss_10_single_client_single_group_search() {
-    print_search_label("BFS", "test_ss_10_single_client_single_group_search");
     // 1 group, 1 server, 1 shard master, 10 shards
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
@@ -1840,9 +1749,7 @@ fn test_ss_10_single_client_single_group_search() {
 /// test_ss_11: Single client, multi-group — BFS search.
 ///
 /// Java: `ShardStorePart1Test.test11SingleClientMultiGroupSearch`
-
 fn test_ss_11_single_client_multi_group_search() {
-    print_search_label("BFS", "test_ss_11_single_client_multi_group_search");
     // 2 groups, 1 server each, 1 shard master, 10 shards
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
@@ -1964,9 +1871,7 @@ fn test_ss_11_single_client_multi_group_search() {
 /// test_ss_12: Multi-client, multi-group — BFS search.
 ///
 /// Java: `ShardStorePart1Test.test12MultiClientMultiGroupSearch`
-
 fn test_ss_12_multi_client_multi_group_search() {
-    print_search_label("BFS", "test_ss_12_multi_client_multi_group_search");
     // 2 groups, 1 server each, 1 shard master, 2 shards
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
@@ -2112,9 +2017,7 @@ fn test_ss_12_multi_client_multi_group_search() {
 /// test_ss_13: One server per group random DFS search.
 ///
 /// Java: `ShardStorePart1Test.test13SingleServerRandomSearch`
-
 fn test_ss_13_single_server_random_search() {
-    print_search_label("RandomDFS", "test_ss_13_single_server_random_search");
     // 2 groups, 1 server each, 1 shard master, 2 shards
     // CCA joins both groups then leaves group 1.
     // 4 KV clients do appends to foo-1 and foo-2.
@@ -2129,9 +2032,7 @@ fn test_ss_13_single_server_random_search() {
 /// test_ss_14: Multiple servers per group random DFS search.
 ///
 /// Java: `ShardStorePart1Test.test14MultiServerRandomSearch`
-
 fn test_ss_14_multi_server_random_search() {
-    print_search_label("RandomDFS", "test_ss_14_multi_server_random_search");
     // 2 groups, 3 servers each, 1 shard master, 2 shards
     // Same structure as test_ss_13 but with Paxos replication per group.
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
@@ -2148,9 +2049,7 @@ fn test_ss_14_multi_server_random_search() {
 /// test_tx_01: Single group, simple transactional workload.
 ///
 /// Java: `ShardStorePart2Test.test01SingleBasic`
-
 fn test_tx_01_single_basic() {
-    print_run_label("tx_01_single_basic");
     let num_shards = 2u32;
     let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 1, 3, num_shards);
     rs.start(); // panics: todo!()
@@ -2161,9 +2060,7 @@ fn test_tx_01_single_basic() {
 /// test_tx_02: Multi-group, simple transactional workload.
 ///
 /// Java: `ShardStorePart2Test.test02MultiBasic`
-
 fn test_tx_02_multi_basic() {
-    print_run_label("tx_02_multi_basic");
     let num_shards = 2u32;
     let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
     rs.start(); // panics: todo!()
@@ -2174,9 +2071,7 @@ fn test_tx_02_multi_basic() {
 /// test_tx_03: No progress when groups cannot communicate.
 ///
 /// Java: `ShardStorePart2Test.test03NoProgress`
-
 fn test_tx_03_no_progress() {
-    print_run_label("tx_03_no_progress");
     let num_shards = 2u32;
     let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
     rs.start(); // panics: todo!()
@@ -2191,9 +2086,7 @@ fn test_tx_03_no_progress() {
 /// test_tx_04: Isolation between MultiPuts and MultiGets.
 ///
 /// Java: `ShardStorePart2Test.test04PutGetIsolation`
-
 fn test_tx_04_put_get_isolation() {
-    print_run_label("tx_04_put_get_isolation");
     let num_shards = 2u32;
     let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
     rs.start(); // panics: todo!()
@@ -2207,9 +2100,7 @@ fn test_tx_04_put_get_isolation() {
 /// test_tx_05: Repeated MultiPuts and MultiGets.
 ///
 /// Java: `ShardStorePart2Test.test05RepeatedPutsGets`
-
 fn test_tx_05_repeated_puts_gets() {
-    print_run_label("tx_05_repeated_puts_gets");
     let num_shards = 10u32;
     let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     rs.start(); // panics: todo!()
@@ -2220,9 +2111,7 @@ fn test_tx_05_repeated_puts_gets() {
 /// test_tx_06: Repeated MultiPuts and MultiGets with unreliable network.
 ///
 /// Java: `ShardStorePart2Test.test06RepeatedPutsGetsUnreliable`
-
 fn test_tx_06_repeated_puts_gets_unreliable() {
-    print_run_label("tx_06_repeated_puts_gets_unreliable");
     let num_shards = 10u32;
     let (mut rs, net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     net.set_drop_rate(0.2);
@@ -2234,9 +2123,7 @@ fn test_tx_06_repeated_puts_gets_unreliable() {
 /// test_tx_07: Repeated MultiPuts and MultiGets with constant shard movement.
 ///
 /// Java: `ShardStorePart2Test.test07ConstantMovement`
-
 fn test_tx_07_constant_movement() {
-    print_run_label("tx_07_constant_movement");
     let num_shards = 10u32;
     let (mut rs, net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     net.set_drop_rate(0.2);
@@ -2249,9 +2136,7 @@ fn test_tx_07_constant_movement() {
 /// test_tx_08: Single client, single group transactional BFS search.
 ///
 /// Java: `ShardStorePart2Test.test08SingleClientSingleGroupSearch`
-
 fn test_tx_08_single_client_single_group_search() {
-    print_search_label("BFS", "test_tx_08_single_client_single_group_search");
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
     let client = sc_addr(1);
@@ -2273,9 +2158,7 @@ fn test_tx_08_single_client_single_group_search() {
 /// test_tx_09: Single client, multi-group transactional BFS search.
 ///
 /// Java: `ShardStorePart2Test.test09SingleClientMultiGroupSearch`
-
 fn test_tx_09_single_client_multi_group_search() {
-    print_search_label("BFS", "test_tx_09_single_client_multi_group_search");
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
     let group2 = ss_group(2, 1);
@@ -2298,9 +2181,7 @@ fn test_tx_09_single_client_multi_group_search() {
 /// test_tx_10: Multi-client, multi-group transactional BFS search.
 ///
 /// Java: `ShardStorePart2Test.test10MultiClientMultiGroupSearch`
-
 fn test_tx_10_multi_client_multi_group_search() {
-    print_search_label("BFS", "test_tx_10_multi_client_multi_group_search");
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
     let group2 = ss_group(2, 1);
@@ -2323,9 +2204,7 @@ fn test_tx_10_multi_client_multi_group_search() {
 /// test_tx_11: One server per group transactional random DFS search.
 ///
 /// Java: `ShardStorePart2Test.test11SingleServerRandomSearch`
-
 fn test_tx_11_single_server_random_search() {
-    print_search_label("RandomDFS", "test_tx_11_single_server_random_search");
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 1);
     let group2 = ss_group(2, 1);
@@ -2346,9 +2225,7 @@ fn test_tx_11_single_server_random_search() {
 /// test_tx_12: Multiple servers per group transactional random DFS search.
 ///
 /// Java: `ShardStorePart2Test.test12MultiServerRandomSearch`
-
 fn test_tx_12_multi_server_random_search() {
-    print_search_label("RandomDFS", "test_tx_12_multi_server_random_search");
     let sm_addrs: Vec<Address> = vec![sm_addr(1)];
     let group1 = ss_group(1, 3);
     let group2 = ss_group(2, 3);
@@ -2366,7 +2243,6 @@ fn test_tx_12_multi_server_random_search() {
 // ---------------------------------------------------------------------------
 
 fn test_shard_config_clone_eq() {
-    print_run_label("shard_config_clone_eq");
     let c1 = ShardConfig {
         config_num: 0,
         group_info: BTreeMap::new(),
@@ -2376,7 +2252,6 @@ fn test_shard_config_clone_eq() {
 }
 
 fn test_shard_master_result_variants() {
-    print_run_label("shard_master_result_variants");
     let _ = ShardMasterResult::Ok;
     let _ = ShardMasterResult::Error;
     let _ = ShardMasterResult::Config(ShardConfig {
@@ -2386,7 +2261,6 @@ fn test_shard_master_result_variants() {
 }
 
 fn test_transaction_trait_impls() {
-    print_run_label("transaction_trait_impls");
     use lab4::Transaction;
     let mg = MultiGet {
         keys: ["a".to_string(), "b".to_string()].into_iter().collect(),
@@ -2413,7 +2287,6 @@ fn test_transaction_trait_impls() {
 }
 
 fn test_multi_get_run() {
-    print_run_label("multi_get_run");
     use lab4::Transaction;
     let mg = MultiGet {
         keys: ["a".to_string(), "b".to_string()].into_iter().collect(),
@@ -2430,7 +2303,6 @@ fn test_multi_get_run() {
 }
 
 fn test_multi_put_run() {
-    print_run_label("multi_put_run");
     use lab4::Transaction;
     let mp = MultiPut {
         values: [
@@ -2451,7 +2323,6 @@ fn test_multi_put_run() {
 }
 
 fn test_swap_run() {
-    print_run_label("swap_run");
     use lab4::Transaction;
     let sw = Swap {
         key1: "a".to_string(),
@@ -2470,8 +2341,31 @@ fn test_swap_run() {
 }
 
 // ---------------------------------------------------------------------------
-// Custom test harness main
+// Custom test harness
 // ---------------------------------------------------------------------------
+
+fn print_run_label(name: &str) {
+    eprintln!("\n\x1b[33m[RUN]\x1b[0m {}", name);
+}
+
+fn print_search_label(name: &str, strategy: &str) {
+    eprintln!("\n\x1b[33m[SEARCH {}]\x1b[0m {}", strategy, name);
+}
+
+fn print_pass(name: &str) {
+    eprintln!("\x1b[32m[PASS]\x1b[0m {}", name);
+}
+
+fn print_fail(name: &str, err: &str) {
+    eprintln!("\x1b[31m[FAIL]\x1b[0m {} — {}", name, err);
+}
+
+fn print_skip(name: &str) {
+    eprintln!(
+        "\x1b[36m[SKIP]\x1b[0m {} (requires student implementation)",
+        name
+    );
+}
 
 struct TestEntry {
     name: &'static str,
@@ -2484,150 +2378,186 @@ fn main() {
     let include_ignored = args
         .iter()
         .any(|a| a == "--include-ignored" || a == "--ignored");
-    let filter: Option<&str> = args
+
+    // Filter: any non-flag args after "--" or after the binary name are test name filters
+    let filters: Vec<&str> = args
         .iter()
         .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .map(|s| s.as_str());
+        .filter(|a| !a.starts_with('-'))
+        .map(|s| s.as_str())
+        .collect();
 
     let tests: Vec<TestEntry> = vec![
+        // Infrastructure tests (always run, no #[ignore])
         TestEntry {
-            name: "00_skeleton_compiles",
+            name: "test00_skeleton_compiles",
             func: test00_skeleton_compiles,
             ignored: false,
         },
         TestEntry {
-            name: "01_query_before_join_returns_error",
-            func: test01_query_before_join_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "01b_query_by_num_before_join_returns_error",
-            func: test01b_query_by_num_before_join_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "02_single_join_all_shards_assigned",
-            func: test02_single_join_all_shards_assigned,
-            ignored: true,
-        },
-        TestEntry {
-            name: "03_duplicate_join_returns_error",
-            func: test03_duplicate_join_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "04_leave_nonexistent_returns_error",
-            func: test04_leave_nonexistent_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "04b_leave_empty_returns_error",
-            func: test04b_leave_empty_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "05_two_groups_shards_balanced",
-            func: test05_two_groups_shards_balanced,
-            ignored: true,
-        },
-        TestEntry {
-            name: "06_three_groups_shards_balanced",
-            func: test06_three_groups_shards_balanced,
-            ignored: true,
-        },
-        TestEntry {
-            name: "07_leave_shards_redistributed",
-            func: test07_leave_shards_redistributed,
-            ignored: true,
-        },
-        TestEntry {
-            name: "08_move_shard",
-            func: test08_move_shard,
-            ignored: true,
-        },
-        TestEntry {
-            name: "09_move_same_group_returns_error",
-            func: test09_move_same_group_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "10_move_nonexistent_group_returns_error",
-            func: test10_move_nonexistent_group_returns_error,
-            ignored: true,
-        },
-        TestEntry {
-            name: "11_historical_queries",
-            func: test11_historical_queries,
-            ignored: true,
-        },
-        TestEntry {
-            name: "12_config_numbers_monotonic",
-            func: test12_config_numbers_monotonic,
-            ignored: true,
-        },
-        TestEntry {
-            name: "12b_leave_then_rejoin",
-            func: test12b_leave_then_rejoin,
-            ignored: true,
-        },
-        TestEntry {
-            name: "key_to_shard_trailing_digits",
+            name: "test_key_to_shard_trailing_digits",
             func: test_key_to_shard_trailing_digits,
             ignored: false,
         },
         TestEntry {
-            name: "key_to_shard_range",
+            name: "test_key_to_shard_range",
             func: test_key_to_shard_range,
             ignored: false,
         },
         TestEntry {
-            name: "13_shardmaster_invariants_exhaustive",
-            func: test13_shardmaster_invariants_exhaustive,
+            name: "test_shard_config_clone_eq",
+            func: test_shard_config_clone_eq,
+            ignored: false,
+        },
+        TestEntry {
+            name: "test_shard_master_result_variants",
+            func: test_shard_master_result_variants,
+            ignored: false,
+        },
+        TestEntry {
+            name: "test_transaction_trait_impls",
+            func: test_transaction_trait_impls,
+            ignored: false,
+        },
+        TestEntry {
+            name: "test_multi_get_run",
+            func: test_multi_get_run,
+            ignored: false,
+        },
+        TestEntry {
+            name: "test_multi_put_run",
+            func: test_multi_put_run,
+            ignored: false,
+        },
+        TestEntry {
+            name: "test_swap_run",
+            func: test_swap_run,
+            ignored: false,
+        },
+        // ShardMaster unit tests (student implementation required)
+        TestEntry {
+            name: "test01_query_before_join_returns_error",
+            func: test01_query_before_join_returns_error,
             ignored: true,
         },
         TestEntry {
-            name: "ss_01_basic",
+            name: "test01b_query_by_num_before_join_returns_error",
+            func: test01b_query_by_num_before_join_returns_error,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test02_single_join_all_shards_assigned",
+            func: test02_single_join_all_shards_assigned,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test03_duplicate_join_returns_error",
+            func: test03_duplicate_join_returns_error,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test04_leave_nonexistent_returns_error",
+            func: test04_leave_nonexistent_returns_error,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test04b_leave_empty_returns_error",
+            func: test04b_leave_empty_returns_error,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test05_two_groups_shards_balanced",
+            func: test05_two_groups_shards_balanced,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test06_three_groups_shards_balanced",
+            func: test06_three_groups_shards_balanced,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test07_leave_shards_redistributed",
+            func: test07_leave_shards_redistributed,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test08_move_shard",
+            func: test08_move_shard,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test09_move_same_group_returns_error",
+            func: test09_move_same_group_returns_error,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test10_move_nonexistent_group_returns_error",
+            func: test10_move_nonexistent_group_returns_error,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test11_historical_queries",
+            func: test11_historical_queries,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test12_config_numbers_monotonic",
+            func: test12_config_numbers_monotonic,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test12b_leave_then_rejoin",
+            func: test12b_leave_then_rejoin,
+            ignored: true,
+        },
+        TestEntry {
+            name: "test13_shardmaster_invariants_exhaustive",
+            func: test13_shardmaster_invariants_exhaustive,
+            ignored: true,
+        },
+        // ShardStore distributed tests
+        TestEntry {
+            name: "test_ss_01_basic",
             func: test_ss_01_basic,
             ignored: true,
         },
         TestEntry {
-            name: "ss_02_join_leave",
+            name: "test_ss_02_join_leave",
             func: test_ss_02_join_leave,
             ignored: true,
         },
         TestEntry {
-            name: "ss_03_shards_move_on_join",
+            name: "test_ss_03_shards_move_on_join",
             func: test_ss_03_shards_move_on_join,
             ignored: true,
         },
         TestEntry {
-            name: "ss_04_shards_move_on_move",
+            name: "test_ss_04_shards_move_on_move",
             func: test_ss_04_shards_move_on_move,
             ignored: true,
         },
         TestEntry {
-            name: "ss_05_progress_with_majorities",
+            name: "test_ss_05_progress_with_majorities",
             func: test_ss_05_progress_with_majorities,
             ignored: true,
         },
         TestEntry {
-            name: "ss_06_repeated_partitioning",
+            name: "test_ss_06_repeated_partitioning",
             func: test_ss_06_repeated_partitioning,
             ignored: true,
         },
         TestEntry {
-            name: "ss_07_constant_movement",
+            name: "test_ss_07_constant_movement",
             func: test_ss_07_constant_movement,
             ignored: true,
         },
         TestEntry {
-            name: "ss_08_join_leave_unreliable",
+            name: "test_ss_08_join_leave_unreliable",
             func: test_ss_08_join_leave_unreliable,
             ignored: true,
         },
         TestEntry {
-            name: "ss_09_constant_movement_unreliable",
+            name: "test_ss_09_constant_movement_unreliable",
             func: test_ss_09_constant_movement_unreliable,
             ignored: true,
         },
@@ -2656,38 +2586,39 @@ fn main() {
             func: test_ss_14_multi_server_random_search,
             ignored: true,
         },
+        // Transaction tests
         TestEntry {
-            name: "tx_01_single_basic",
+            name: "test_tx_01_single_basic",
             func: test_tx_01_single_basic,
             ignored: true,
         },
         TestEntry {
-            name: "tx_02_multi_basic",
+            name: "test_tx_02_multi_basic",
             func: test_tx_02_multi_basic,
             ignored: true,
         },
         TestEntry {
-            name: "tx_03_no_progress",
+            name: "test_tx_03_no_progress",
             func: test_tx_03_no_progress,
             ignored: true,
         },
         TestEntry {
-            name: "tx_04_put_get_isolation",
+            name: "test_tx_04_put_get_isolation",
             func: test_tx_04_put_get_isolation,
             ignored: true,
         },
         TestEntry {
-            name: "tx_05_repeated_puts_gets",
+            name: "test_tx_05_repeated_puts_gets",
             func: test_tx_05_repeated_puts_gets,
             ignored: true,
         },
         TestEntry {
-            name: "tx_06_repeated_puts_gets_unreliable",
+            name: "test_tx_06_repeated_puts_gets_unreliable",
             func: test_tx_06_repeated_puts_gets_unreliable,
             ignored: true,
         },
         TestEntry {
-            name: "tx_07_constant_movement",
+            name: "test_tx_07_constant_movement",
             func: test_tx_07_constant_movement,
             ignored: true,
         },
@@ -2716,73 +2647,49 @@ fn main() {
             func: test_tx_12_multi_server_random_search,
             ignored: true,
         },
-        TestEntry {
-            name: "shard_config_clone_eq",
-            func: test_shard_config_clone_eq,
-            ignored: false,
-        },
-        TestEntry {
-            name: "shard_master_result_variants",
-            func: test_shard_master_result_variants,
-            ignored: false,
-        },
-        TestEntry {
-            name: "transaction_trait_impls",
-            func: test_transaction_trait_impls,
-            ignored: false,
-        },
-        TestEntry {
-            name: "multi_get_run",
-            func: test_multi_get_run,
-            ignored: false,
-        },
-        TestEntry {
-            name: "multi_put_run",
-            func: test_multi_put_run,
-            ignored: false,
-        },
-        TestEntry {
-            name: "swap_run",
-            func: test_swap_run,
-            ignored: false,
-        },
     ];
 
     let mut passed = 0u32;
     let mut failed = 0u32;
     let mut skipped = 0u32;
-    let mut failures: Vec<&str> = Vec::new();
 
-    for t in &tests {
-        if let Some(f) = filter {
-            if !t.name.contains(f) {
-                continue;
-            }
+    for test in &tests {
+        // Apply name filters
+        if !filters.is_empty() && !filters.iter().any(|f| test.name.contains(f)) {
+            continue;
         }
-        if t.ignored && !include_ignored {
+
+        if test.ignored && !include_ignored {
+            print_skip(test.name);
             skipped += 1;
             continue;
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(t.func));
-        match result {
+
+        print_run_label(test.name);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(test.func)) {
             Ok(()) => {
-                eprint!("\x1b[32m[  PASS  ]\x1b[0m {}\n", t.name);
+                print_pass(test.name);
                 passed += 1;
             }
-            Err(_) => {
-                eprint!("\x1b[31m[  FAIL  ]\x1b[0m {}\n", t.name);
+            Err(e) => {
+                let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = e.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                print_fail(test.name, &msg);
                 failed += 1;
-                failures.push(t.name);
             }
         }
     }
-    eprintln!();
-    eprintln!("{} passed, {} failed, {} skipped", passed, failed, skipped);
-    if !failures.is_empty() {
-        eprintln!("failures:");
-        for name in &failures {
-            eprintln!("    {}", name);
-        }
+
+    eprintln!(
+        "\n{} passed, {} failed, {} skipped",
+        passed, failed, skipped
+    );
+    if failed > 0 {
         std::process::exit(1);
     }
 }
