@@ -23,6 +23,43 @@ use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState}
 use serde_json;
 
 // ---------------------------------------------------------------------------
+// Search-test label helper (bypasses libtest output capture)
+// ---------------------------------------------------------------------------
+
+/// Prints a blue `[ SEARCH ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_search_label(strategy: &str, test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[ SEARCH ]\x1b[0m {test_name} ({strategy})\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    // Fallback: write directly to stdout fd, which also bypasses libtest capture.
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+/// Prints a blue `[  RUN   ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_run_label(test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[  RUN   ]\x1b[0m {test_name}\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
 // Address helpers
 // ---------------------------------------------------------------------------
 
@@ -386,8 +423,8 @@ fn no_decisions() -> StatePredicate<SearchState> {
 // ---------------------------------------------------------------------------
 
 /// Skeleton compiles and basic field access works.
-#[test]
 fn test_skeleton_compiles() {
+    print_run_label("skeleton_compiles");
     let server = SimpleServer::new(server_addr());
     let client = SimpleClient::new(client_addr(1), server_addr());
     assert!(client.pending.is_none());
@@ -397,9 +434,8 @@ fn test_skeleton_compiles() {
 }
 
 /// KVStore basic operations.
-#[ignore = "requires student implementation"]
-#[test]
 fn test_kvstore_basic_ops() {
+    print_run_label("kvstore_basic_ops");
     use lab1::KVStore;
     let mut store = KVStore::new();
     assert_eq!(
@@ -480,9 +516,8 @@ fn test_kvstore_basic_ops() {
     );
 }
 /// AMO deduplication works.
-#[ignore = "requires student implementation"]
-#[test]
 fn test_amo_deduplication() {
+    print_run_label("amo_deduplication");
     use lab1::{AMOApplication, KVStore};
     let mut amo = AMOApplication::new(KVStore::new());
     let client = Address::new("client1");
@@ -501,9 +536,8 @@ fn test_amo_deduplication() {
 }
 
 /// AMO seq_num increments — later commands see the latest written value.
-#[ignore = "requires student implementation"]
-#[test]
 fn test_amo_increments_seq_num() {
+    print_run_label("amo_increments_seq_num");
     use lab1::{AMOApplication, KVStore};
     let mut amo = AMOApplication::new(KVStore::new());
     let client = Address::new("client1");
@@ -543,8 +577,8 @@ fn test_amo_increments_seq_num() {
 /// test01: No reply arrives when server is not running.
 /// In Java this is "client throws InterruptedException when blocked".
 /// In Rust, ClientBridge::recv_timeout returns None on timeout.
-#[test]
 fn test01_no_reply_without_server() {
+    print_run_label("01_no_reply_without_server");
     let net = Network::new();
     let bridge = ClientBridge::new(net.clone(), client_addr(1));
     let req_json = make_request_json(bridge.addr(), 1, KvCommand::Get { key: "FOO".into() });
@@ -557,9 +591,8 @@ fn test01_no_reply_without_server() {
 }
 
 /// test02: Single client basic operations (Put, Get, Append, Get).
-#[test]
-#[ignore = "requires student implementation"]
 fn test02_single_client_basic() {
+    print_run_label("02_single_client_basic");
     let (mut rs, net) = make_run_state();
     rs.start();
     let bridge = ClientBridge::new(net.clone(), client_addr(1));
@@ -614,9 +647,8 @@ fn test02_single_client_basic() {
 }
 
 /// test03: Multiple clients with different keys — all results correct.
-#[test]
-#[ignore = "requires student implementation"]
 fn test03_multi_client_different_keys() {
+    print_run_label("03_multi_client_different_keys");
     let (mut rs, net) = make_run_state();
     rs.start();
 
@@ -646,9 +678,8 @@ fn test03_multi_client_different_keys() {
 }
 
 /// test04: Multiple clients append to same key — all appends executed exactly once.
-#[test]
-#[ignore = "requires student implementation"]
 fn test04_multi_client_same_key_appends() {
+    print_run_label("04_multi_client_same_key_appends");
     let (mut rs, net) = make_run_state();
     rs.start();
 
@@ -697,9 +728,8 @@ fn test04_multi_client_same_key_appends() {
 }
 
 /// test05: Single client finishes operations over unreliable network.
-#[test]
-#[ignore = "requires student implementation"]
 fn test05_single_client_unreliable_network() {
+    print_run_label("05_single_client_unreliable_network");
     let (mut rs, net) = make_run_state();
     net.set_drop_rate(0.5);
     rs.start();
@@ -727,9 +757,8 @@ fn test05_single_client_unreliable_network() {
 // ---------------------------------------------------------------------------
 
 /// test06: Single client, unreliable network — Put+Get correct.
-#[test]
-#[ignore = "requires student implementation"]
 fn test06_unreliable_single_client() {
+    print_run_label("06_unreliable_single_client");
     let (mut rs, net) = make_run_state();
     net.set_drop_rate(0.2);
     rs.start();
@@ -755,9 +784,8 @@ fn test06_unreliable_single_client() {
 }
 
 /// test07: Single client sequential appends, unreliable network (80% deliver rate).
-#[test]
-#[ignore = "requires student implementation"]
 fn test07_single_client_appends_unreliable() {
+    print_run_label("07_single_client_appends_unreliable");
     let (mut rs, net) = make_run_state();
     net.set_drop_rate(0.2);
     rs.start();
@@ -778,9 +806,8 @@ fn test07_single_client_appends_unreliable() {
 }
 
 /// test08: Multi-client different key appends, unreliable network.
-#[test]
-#[ignore = "requires student implementation"]
 fn test08_multi_client_different_key_unreliable() {
+    print_run_label("08_multi_client_different_key_unreliable");
     let (mut rs, net) = make_run_state();
     net.set_drop_rate(0.2);
     rs.start();
@@ -809,9 +836,8 @@ fn test08_multi_client_different_key_unreliable() {
 }
 
 /// test09: Multi-client same key appends, unreliable network — linearizable result.
-#[test]
-#[ignore = "requires student implementation"]
 fn test09_multi_client_same_key_unreliable() {
+    print_run_label("09_multi_client_same_key_unreliable");
     let (mut rs, net) = make_run_state();
     net.set_drop_rate(0.2);
     rs.start();
@@ -866,9 +892,8 @@ fn test09_multi_client_same_key_unreliable() {
 ///
 /// Phase 3 (send_command sets a timer): BFS checks that `send_command` produced
 ///   at least one timer, which is required for the retry path on lossy networks.
-#[test]
-#[ignore = "requires student implementation"]
 fn test10_single_client_put_append_get_search() {
+    print_search_label("BFS", "10_single_client_put_append_get_search");
     let cmds = vec![
         KvCommand::Put {
             key: "foo".into(),
@@ -1061,9 +1086,8 @@ fn test10_single_client_put_append_get_search() {
 }
 
 /// test11: BFS — single client Append+Append+Get, exhausts state space.
-#[test]
-#[ignore = "requires student implementation"]
 fn test11_single_client_append_append_get_search() {
+    print_search_label("BFS", "11_single_client_append_append_get_search");
     let initial = make_search_state(
         1,
         vec![
@@ -1157,9 +1181,8 @@ fn test11_single_client_append_append_get_search() {
 }
 
 /// test12: BFS — 2 clients different keys.
-#[test]
-#[ignore = "requires student implementation"]
 fn test12_two_clients_different_keys_search() {
+    print_search_label("BFS", "12_two_clients_different_keys_search");
     let initial = make_search_state(
         2,
         vec![
@@ -1229,9 +1252,8 @@ fn test12_two_clients_different_keys_search() {
 }
 
 /// test13: BFS — 2 clients same key appends (linearizable).
-#[test]
-#[ignore = "requires student implementation"]
 fn test13_two_clients_same_key_appends_search() {
+    print_search_label("BFS", "13_two_clients_same_key_appends_search");
     let initial = make_search_state(
         2,
         vec![
@@ -1323,9 +1345,8 @@ fn test13_two_clients_same_key_appends_search() {
 }
 
 /// test14: BFS — single client multi-command workload (depth-bounded).
-#[test]
-#[ignore = "requires student implementation"]
 fn test14_multi_command_bfs() {
+    print_search_label("BFS", "14_multi_command_bfs");
     let cmds: Vec<KvCommand> = (0..3)
         .flat_map(|i| {
             vec![
@@ -1360,9 +1381,8 @@ fn test14_multi_command_bfs() {
 }
 
 /// test15: DFS — single client multi-command workload.
-#[test]
-#[ignore = "requires student implementation"]
 fn test15_multi_command_dfs() {
+    print_search_label("RandomDFS", "15_multi_command_dfs");
     let cmds: Vec<KvCommand> = (0..3)
         .flat_map(|i| {
             vec![
@@ -1397,9 +1417,8 @@ fn test15_multi_command_dfs() {
 }
 
 /// test16: DFS — 2-client multi-command workload.
-#[test]
-#[ignore = "requires student implementation"]
 fn test16_two_client_dfs() {
+    print_search_label("RandomDFS", "16_two_client_dfs");
     let cmds: Vec<KvCommand> = (0..3)
         .flat_map(|i| {
             vec![
@@ -1438,9 +1457,8 @@ fn test16_two_client_dfs() {
 /// test17_long_running_workload: 4 clients run sequential Put/Append ops for ~10s,
 /// then all results are verified correct.
 /// Java: ClientServerPart2Test.test06LongRunningWorkload
-#[test]
-#[ignore = "requires student implementation"]
 fn test17_long_running_workload() {
+    print_run_label("17_long_running_workload");
     let (mut rs, net) = make_run_state();
     rs.start();
 
@@ -1485,9 +1503,8 @@ fn test17_long_running_workload() {
 ///
 /// We run 5 clients × 5 keys × 3 iteration appends (75 total) followed by
 /// 5×5 = 25 empty puts, then verify fresh gets return "".
-#[test]
-#[ignore = "requires student implementation"]
 fn test05_garbage_collection() {
+    print_run_label("05_garbage_collection");
     const VALUE_SIZE: usize = 100; // smaller than Java's 1 MB to keep test fast
     const ITEMS: usize = 5;
     const ITERS: usize = 3;
@@ -1613,9 +1630,8 @@ fn test05_garbage_collection() {
 /// 1. BFS with 1 client — bounded depth, results_ok holds.
 /// 2. DFS with 1 client — bounded depth 1000.
 /// 3. DFS with 2 clients — bounded depth 1000.
-#[test]
-#[ignore = "requires student implementation"]
 fn test18_random_search_infinite_workloads() {
+    print_search_label("BFS+RandomDFS", "18_random_search_infinite_workloads");
     // A "long" workload: alternating Put/Get on different keys.
     // This simulates the Java `differentKeysInfiniteWorkload` within a finite
     // state space. We use 8 Put+Get pairs (16 commands total per client).
@@ -1706,4 +1722,182 @@ fn test18_random_search_infinite_workloads() {
         max_time: None,
     });
     assert_no_violation!(result_dfs2);
+}
+
+// ---------------------------------------------------------------------------
+// Custom test harness main
+// ---------------------------------------------------------------------------
+
+struct TestEntry {
+    name: &'static str,
+    func: fn(),
+    ignored: bool,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let include_ignored = args
+        .iter()
+        .any(|a| a == "--include-ignored" || a == "--ignored");
+    let filter: Option<&str> = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.as_str());
+
+    let tests: Vec<TestEntry> = vec![
+        TestEntry {
+            name: "skeleton_compiles",
+            func: test_skeleton_compiles,
+            ignored: false,
+        },
+        TestEntry {
+            name: "kvstore_basic_ops",
+            func: test_kvstore_basic_ops,
+            ignored: true,
+        },
+        TestEntry {
+            name: "amo_deduplication",
+            func: test_amo_deduplication,
+            ignored: true,
+        },
+        TestEntry {
+            name: "amo_increments_seq_num",
+            func: test_amo_increments_seq_num,
+            ignored: true,
+        },
+        TestEntry {
+            name: "01_no_reply_without_server",
+            func: test01_no_reply_without_server,
+            ignored: false,
+        },
+        TestEntry {
+            name: "02_single_client_basic",
+            func: test02_single_client_basic,
+            ignored: true,
+        },
+        TestEntry {
+            name: "03_multi_client_different_keys",
+            func: test03_multi_client_different_keys,
+            ignored: true,
+        },
+        TestEntry {
+            name: "04_multi_client_same_key_appends",
+            func: test04_multi_client_same_key_appends,
+            ignored: true,
+        },
+        TestEntry {
+            name: "05_single_client_unreliable_network",
+            func: test05_single_client_unreliable_network,
+            ignored: true,
+        },
+        TestEntry {
+            name: "06_unreliable_single_client",
+            func: test06_unreliable_single_client,
+            ignored: true,
+        },
+        TestEntry {
+            name: "07_single_client_appends_unreliable",
+            func: test07_single_client_appends_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "08_multi_client_different_key_unreliable",
+            func: test08_multi_client_different_key_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "09_multi_client_same_key_unreliable",
+            func: test09_multi_client_same_key_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "10_single_client_put_append_get_search",
+            func: test10_single_client_put_append_get_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "11_single_client_append_append_get_search",
+            func: test11_single_client_append_append_get_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "12_two_clients_different_keys_search",
+            func: test12_two_clients_different_keys_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "13_two_clients_same_key_appends_search",
+            func: test13_two_clients_same_key_appends_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "14_multi_command_bfs",
+            func: test14_multi_command_bfs,
+            ignored: true,
+        },
+        TestEntry {
+            name: "15_multi_command_dfs",
+            func: test15_multi_command_dfs,
+            ignored: true,
+        },
+        TestEntry {
+            name: "16_two_client_dfs",
+            func: test16_two_client_dfs,
+            ignored: true,
+        },
+        TestEntry {
+            name: "17_long_running_workload",
+            func: test17_long_running_workload,
+            ignored: true,
+        },
+        TestEntry {
+            name: "05_garbage_collection",
+            func: test05_garbage_collection,
+            ignored: true,
+        },
+        TestEntry {
+            name: "18_random_search_infinite_workloads",
+            func: test18_random_search_infinite_workloads,
+            ignored: true,
+        },
+    ];
+
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+    let mut failures: Vec<&str> = Vec::new();
+
+    for t in &tests {
+        if let Some(f) = filter {
+            if !t.name.contains(f) {
+                continue;
+            }
+        }
+        if t.ignored && !include_ignored {
+            skipped += 1;
+            continue;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(t.func));
+        match result {
+            Ok(()) => {
+                eprint!("\x1b[32m[  PASS  ]\x1b[0m {}\n", t.name);
+                passed += 1;
+            }
+            Err(_) => {
+                eprint!("\x1b[31m[  FAIL  ]\x1b[0m {}\n", t.name);
+                failed += 1;
+                failures.push(t.name);
+            }
+        }
+    }
+    eprintln!();
+    eprintln!("{} passed, {} failed, {} skipped", passed, failed, skipped);
+    if !failures.is_empty() {
+        eprintln!("failures:");
+        for name in &failures {
+            eprintln!("    {}", name);
+        }
+        std::process::exit(1);
+    }
 }

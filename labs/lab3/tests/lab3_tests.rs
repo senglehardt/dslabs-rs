@@ -30,6 +30,43 @@ use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState}
 use serde_json;
 
 // ---------------------------------------------------------------------------
+// Search-test label helper (bypasses libtest output capture)
+// ---------------------------------------------------------------------------
+
+/// Prints a blue `[ SEARCH ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_search_label(strategy: &str, test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[ SEARCH ]\x1b[0m {test_name} ({strategy})\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    // Fallback: write directly to stdout fd, which also bypasses libtest capture.
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+/// Prints a blue `[  RUN   ]` label directly to the terminal so it is visible
+/// even when the test harness captures stdout/stderr.
+#[allow(dead_code)]
+fn print_run_label(test_name: &str) {
+    use std::io::Write;
+    let msg = format!("\x1b[34m[  RUN   ]\x1b[0m {test_name}\n");
+    #[cfg(unix)]
+    {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(msg.as_bytes());
+            return;
+        }
+    }
+    let _ = std::io::stdout().lock().write_all(msg.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -397,8 +434,8 @@ fn none_decided() -> StatePredicate<SearchState> {
 // Java: client.getResult() blocks forever (InterruptedException).
 // Rust: We verify no reply arrives within 300ms when RunState is not started.
 // ---------------------------------------------------------------------------
-#[test]
 fn test01_client_blocks_without_servers() {
+    print_run_label("01_client_blocks_without_servers");
     let servers: Vec<Address> = (1..=3).map(server_addr).collect();
     let net = Network::new();
     // RunState created but NOT started
@@ -420,9 +457,8 @@ fn test01_client_blocks_without_servers() {
 // test02 — single client, simple put/get operations
 // Points: 5
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test02_basic() {
+    print_run_label("02_basic");
     let (mut rs, net, servers) = make_run_state(3);
     rs.start();
 
@@ -473,9 +509,8 @@ fn test02_basic() {
 // test03 — three sequential clients, 5 servers, no partition
 // Points: 5
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test03_no_partition() {
+    print_run_label("03_no_partition");
     let (mut rs, net, servers) = make_run_state(5);
     rs.start();
 
@@ -524,9 +559,8 @@ fn test03_no_partition() {
 // test04 — progress in majority partition (3 of 5 + client)
 // Points: 5
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test04_progress_in_majority() {
+    print_run_label("04_progress_in_majority");
     let servers: Vec<Address> = (1..=5).map(server_addr).collect();
     let net = Network::new();
     let mut rs = RunState::with_network(net.clone());
@@ -561,9 +595,8 @@ fn test04_progress_in_majority() {
 // test05 — no progress in minority (2 of 5 servers + client)
 // Points: 5
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test05_no_progress_in_minority() {
+    print_run_label("05_no_progress_in_minority");
     let servers: Vec<Address> = (1..=5).map(server_addr).collect();
     let net = Network::new();
     let mut rs = RunState::with_network(net.clone());
@@ -603,9 +636,8 @@ fn test05_no_progress_in_minority() {
 // test06 — progress after partition healed
 // Points: 5
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test06_progress_after_heal() {
+    print_run_label("06_progress_after_heal");
     let servers: Vec<Address> = (1..=5).map(server_addr).collect();
     let net = Network::new();
     let mut rs = RunState::with_network(net.clone());
@@ -654,9 +686,8 @@ fn test06_progress_after_heal() {
 // test07 — one server switches partitions
 // Points: 10
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test07_server_switches_partitions() {
+    print_run_label("07_server_switches_partitions");
     let servers: Vec<Address> = (1..=5).map(server_addr).collect();
     let net = Network::new();
     let mut rs = RunState::with_network(net.clone());
@@ -707,9 +738,8 @@ fn test07_server_switches_partitions() {
 // test08 — multiple clients, synchronous put/get (5 clients, 5 iters each)
 // Points: 10
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test08_synchronous_clients() {
+    print_run_label("08_synchronous_clients");
     let n_clients = 5;
     let n_iters = 5;
     let (mut rs, net, servers) = make_run_state(3);
@@ -769,9 +799,8 @@ fn test08_synchronous_clients() {
 // test09 — concurrent appends (10 clients, 3 rounds each)
 // Points: 10
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test09_concurrent_appends() {
+    print_run_label("09_concurrent_appends");
     let n_clients = 10;
     let n_rounds = 3;
     let (mut rs, net, servers) = make_run_state(3);
@@ -818,9 +847,8 @@ fn test09_concurrent_appends() {
 // test10 — message count: ≤ 15 * n_servers messages per agreed command
 // Points: 10
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test10_message_count() {
+    print_run_label("10_message_count");
     let n_rounds: u64 = 100;
     let n_servers: usize = 5;
     let (mut rs, net, servers) = make_run_state(n_servers);
@@ -865,9 +893,8 @@ fn test10_message_count() {
 // returns ≥ 1 (always valid) and verify progress — a correct implementation
 // must advance first_non_cleared past 1 after executing enough commands.
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test11_clears_memory() {
+    print_run_label("11_clears_memory");
     let (mut rs, net, servers) = make_run_state(3);
     rs.start();
 
@@ -904,9 +931,8 @@ fn test11_clears_memory() {
 // test12 — unreliable (20% drop): single client simple ops
 // Points: 10
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test12_basic_unreliable() {
+    print_run_label("12_basic_unreliable");
     let (mut rs, net, servers) = make_run_state(3);
     net.set_drop_rate(0.2);
     rs.start();
@@ -942,9 +968,8 @@ fn test12_basic_unreliable() {
 // test13 — unreliable, two sequential clients
 // Points: 10
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test13_simple_put_get_unreliable() {
+    print_run_label("13_simple_put_get_unreliable");
     let (mut rs, net, servers) = make_run_state(3);
     net.set_drop_rate(0.2);
     rs.start();
@@ -981,9 +1006,8 @@ fn test13_simple_put_get_unreliable() {
 // test14 — unreliable, synchronous clients
 // Points: 15
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test14_synchronous_clients_unreliable() {
+    print_run_label("14_synchronous_clients_unreliable");
     let n_clients = 3;
     let n_iters = 3;
     let (mut rs, net, servers) = make_run_state(3);
@@ -1036,9 +1060,8 @@ fn test14_synchronous_clients_unreliable() {
 // test15 — unreliable, concurrent appends
 // Points: 15
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test15_concurrent_appends_unreliable() {
+    print_run_label("15_concurrent_appends_unreliable");
     let n_clients = 5;
     let n_rounds = 3;
     let (mut rs, net, servers) = make_run_state(3);
@@ -1087,9 +1110,8 @@ fn test15_concurrent_appends_unreliable() {
 // Java: test16ToleratesHoles
 // Points: 12
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test16_tolerates_holes() {
+    print_run_label("16_tolerates_holes");
     let n_servers = 5;
     let n_clients = 5;
     let servers: Vec<Address> = (1..=n_servers).map(server_addr).collect();
@@ -1161,9 +1183,8 @@ fn test16_tolerates_holes() {
 // test17 — constant repartitioning (8s), check progress after heal
 // Points: 20
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test17_constant_repartition() {
+    print_run_label("17_constant_repartition");
     let n_servers = 5;
     let servers: Vec<Address> = (1..=n_servers).map(server_addr).collect();
     let net = Network::new();
@@ -1226,9 +1247,8 @@ fn test17_constant_repartition() {
 // test18 — constant repartitioning + 20% drop
 // Points: 30
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test18_constant_repartition_unreliable() {
+    print_run_label("18_constant_repartition_unreliable");
     let n_servers = 5;
     let servers: Vec<Address> = (1..=n_servers).map(server_addr).collect();
     let net = Network::new();
@@ -1282,9 +1302,8 @@ fn test18_constant_repartition_unreliable() {
 // test19 — constant repartition + full throughput (2 clients, unreliable)
 // Points: 30
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test19_repartition_full_throughput() {
+    print_run_label("19_repartition_full_throughput");
     let n_servers = 5;
     let servers: Vec<Address> = (1..=n_servers).map(server_addr).collect();
     let net = Network::new();
@@ -1349,9 +1368,8 @@ fn test19_repartition_full_throughput() {
 // test20 — BFS: 3 servers, 1 client; logs_consistent + markers_valid
 // Points: 20
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test20_basic_search() {
+    print_search_label("BFS", "20_basic_search");
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 1),
         invariants: vec![logs_consistent(), markers_valid(), results_ok()],
@@ -1378,9 +1396,8 @@ fn test20_basic_search() {
 // test21 — BFS: 5 servers but only minority (2) visible; none_decided
 // Points: 15
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test21_no_progress_in_minority_search() {
+    print_search_label("BFS", "21_no_progress_in_minority_search");
     let all_servers: Vec<Address> = (1..=5).map(server_addr).collect();
     let minority: Vec<Address> = all_servers[0..2].to_vec();
     let c1 = client_addr(1);
@@ -1420,9 +1437,8 @@ fn test21_no_progress_in_minority_search() {
 // test22 — BFS: 3 servers, 2 clients, sequential appends visible
 // Points: 30
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test22_two_clients_search() {
+    print_search_label("BFS", "22_two_clients_search");
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 2),
         invariants: vec![logs_consistent(), markers_valid(), results_ok()],
@@ -1452,9 +1468,8 @@ fn test22_two_clients_search() {
 // Simplified from Java (which uses nodeActive/linkActive directed search).
 // We run a plain BFS with logs_consistent as the safety invariant.
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test23_quorum_checking_search() {
+    print_search_label("BFS", "23_quorum_checking_search");
     let result = run_search(SearchConfig {
         initial: make_search_state(5, 2),
         invariants: vec![logs_consistent()],
@@ -1470,9 +1485,8 @@ fn test23_quorum_checking_search() {
 // test24 — BFS: logs with holes (3 servers, 2 clients)
 // Points: 0 (bonus)
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test24_logs_with_holes_search() {
+    print_search_label("BFS", "24_logs_with_holes_search");
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 2),
         invariants: vec![logs_consistent(), markers_valid()],
@@ -1488,9 +1502,8 @@ fn test24_logs_with_holes_search() {
 // test25 — DFS random search, 3 servers, 2 clients
 // Points: 20
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test25_three_server_random_search() {
+    print_search_label("RandomDFS", "25_three_server_random_search");
     let result = run_search(SearchConfig {
         initial: make_search_state(3, 2),
         invariants: vec![logs_consistent(), results_ok()],
@@ -1506,9 +1519,8 @@ fn test25_three_server_random_search() {
 // test26 — DFS random search, 5 servers, 2 clients
 // Points: 20
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test26_five_server_random_search() {
+    print_search_label("RandomDFS", "26_five_server_random_search");
     let result = run_search(SearchConfig {
         initial: make_search_state(5, 2),
         invariants: vec![logs_consistent(), results_ok()],
@@ -1524,9 +1536,8 @@ fn test26_five_server_random_search() {
 // test27 — singleton Paxos: 1 server run + DFS search
 // Points: 0 (bonus)
 // ---------------------------------------------------------------------------
-#[test]
-#[ignore = "requires student implementation"]
 fn test27_singleton_paxos() {
+    print_search_label("Run+RandomDFS", "27_singleton_paxos");
     let servers = vec![server_addr(1)];
     let n_clients = 5;
     let n_rounds: u64 = 5;
@@ -1589,8 +1600,8 @@ fn test27_singleton_paxos() {
 // Infrastructure unit tests (no student todo!() required)
 // ---------------------------------------------------------------------------
 
-#[test]
 fn test_kvstore_basic_ops() {
+    print_run_label("kvstore_basic_ops");
     use lab3::KVStore;
     let mut store = KVStore::new();
     assert_eq!(
@@ -1623,8 +1634,8 @@ fn test_kvstore_basic_ops() {
     );
 }
 
-#[test]
 fn test_amo_deduplication() {
+    print_run_label("amo_deduplication");
     use lab3::{AMOApplication, KVStore};
     let mut amo = AMOApplication::new(KVStore::new());
     let client = Address::new("client1");
@@ -1648,8 +1659,8 @@ fn test_amo_deduplication() {
     assert!(!amo.already_executed(&cmd2));
 }
 
-#[test]
 fn test_ballot_ordering() {
+    print_run_label("ballot_ordering");
     use lab3::Ballot;
     let a = Address::new("a");
     let b = Address::new("b");
@@ -1680,8 +1691,8 @@ fn test_ballot_ordering() {
     );
 }
 
-#[test]
 fn test_paxos_log_slot_status() {
+    print_run_label("paxos_log_slot_status");
     let statuses = vec![
         PaxosLogSlotStatus::Empty,
         PaxosLogSlotStatus::Accepted,
@@ -1696,5 +1707,230 @@ fn test_paxos_log_slot_status() {
                 assert_ne!(statuses[i], statuses[j]);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom test harness main
+// ---------------------------------------------------------------------------
+
+/// A single test entry for the custom harness.
+struct TestEntry {
+    name: &'static str,
+    func: fn(),
+    ignored: bool,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let include_ignored = args
+        .iter()
+        .any(|a| a == "--include-ignored" || a == "--ignored");
+
+    // Optional name filter: any positional arg that isn't a flag
+    let filter: Option<&str> = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.as_str());
+
+    let tests: Vec<TestEntry> = vec![
+        TestEntry {
+            name: "01_client_blocks_without_servers",
+            func: test01_client_blocks_without_servers,
+            ignored: false,
+        },
+        TestEntry {
+            name: "02_basic",
+            func: test02_basic,
+            ignored: true,
+        },
+        TestEntry {
+            name: "03_no_partition",
+            func: test03_no_partition,
+            ignored: true,
+        },
+        TestEntry {
+            name: "04_progress_in_majority",
+            func: test04_progress_in_majority,
+            ignored: true,
+        },
+        TestEntry {
+            name: "05_no_progress_in_minority",
+            func: test05_no_progress_in_minority,
+            ignored: true,
+        },
+        TestEntry {
+            name: "06_progress_after_heal",
+            func: test06_progress_after_heal,
+            ignored: true,
+        },
+        TestEntry {
+            name: "07_server_switches_partitions",
+            func: test07_server_switches_partitions,
+            ignored: true,
+        },
+        TestEntry {
+            name: "08_synchronous_clients",
+            func: test08_synchronous_clients,
+            ignored: true,
+        },
+        TestEntry {
+            name: "09_concurrent_appends",
+            func: test09_concurrent_appends,
+            ignored: true,
+        },
+        TestEntry {
+            name: "10_message_count",
+            func: test10_message_count,
+            ignored: true,
+        },
+        TestEntry {
+            name: "11_clears_memory",
+            func: test11_clears_memory,
+            ignored: true,
+        },
+        TestEntry {
+            name: "12_basic_unreliable",
+            func: test12_basic_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "13_simple_put_get_unreliable",
+            func: test13_simple_put_get_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "14_synchronous_clients_unreliable",
+            func: test14_synchronous_clients_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "15_concurrent_appends_unreliable",
+            func: test15_concurrent_appends_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "16_tolerates_holes",
+            func: test16_tolerates_holes,
+            ignored: true,
+        },
+        TestEntry {
+            name: "17_constant_repartition",
+            func: test17_constant_repartition,
+            ignored: true,
+        },
+        TestEntry {
+            name: "18_constant_repartition_unreliable",
+            func: test18_constant_repartition_unreliable,
+            ignored: true,
+        },
+        TestEntry {
+            name: "19_repartition_full_throughput",
+            func: test19_repartition_full_throughput,
+            ignored: true,
+        },
+        TestEntry {
+            name: "20_basic_search",
+            func: test20_basic_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "21_no_progress_in_minority_search",
+            func: test21_no_progress_in_minority_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "22_two_clients_search",
+            func: test22_two_clients_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "23_quorum_checking_search",
+            func: test23_quorum_checking_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "24_logs_with_holes_search",
+            func: test24_logs_with_holes_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "25_three_server_random_search",
+            func: test25_three_server_random_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "26_five_server_random_search",
+            func: test26_five_server_random_search,
+            ignored: true,
+        },
+        TestEntry {
+            name: "27_singleton_paxos",
+            func: test27_singleton_paxos,
+            ignored: true,
+        },
+        TestEntry {
+            name: "kvstore_basic_ops",
+            func: test_kvstore_basic_ops,
+            ignored: false,
+        },
+        TestEntry {
+            name: "amo_deduplication",
+            func: test_amo_deduplication,
+            ignored: false,
+        },
+        TestEntry {
+            name: "ballot_ordering",
+            func: test_ballot_ordering,
+            ignored: false,
+        },
+        TestEntry {
+            name: "paxos_log_slot_status",
+            func: test_paxos_log_slot_status,
+            ignored: false,
+        },
+    ];
+
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+    let mut failures: Vec<&str> = Vec::new();
+
+    for t in &tests {
+        // Apply name filter if provided
+        if let Some(f) = filter {
+            if !t.name.contains(f) {
+                continue;
+            }
+        }
+
+        if t.ignored && !include_ignored {
+            skipped += 1;
+            continue;
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(t.func));
+        match result {
+            Ok(()) => {
+                eprint!("\x1b[32m[  PASS  ]\x1b[0m {}\n", t.name);
+                passed += 1;
+            }
+            Err(_) => {
+                eprint!("\x1b[31m[  FAIL  ]\x1b[0m {}\n", t.name);
+                failed += 1;
+                failures.push(t.name);
+            }
+        }
+    }
+
+    eprintln!();
+    eprintln!("{} passed, {} failed, {} skipped", passed, failed, skipped);
+    if !failures.is_empty() {
+        eprintln!("failures:");
+        for name in &failures {
+            eprintln!("    {}", name);
+        }
+        std::process::exit(1);
     }
 }
