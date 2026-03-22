@@ -41,8 +41,19 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
         // No-op — client waits for send_command.
     }
 
-    fn handle(&mut self, _msg: GenericMsg<C, R>, _from: Address, _out: &mut Out<Self>) {
-        todo!()
+    fn handle(&mut self, msg: GenericMsg<C, R>, _from: Address, _out: &mut Out<Self>) {
+        // todo!()
+        match msg {
+            GenericMsg::PaxosReply(reply) => {
+                if let Some(pending) = &self.pending {
+                    if reply.result.seq_num == pending.seq_num {
+                        self.result = Some(reply.result.result);
+                        self.pending = None;
+                    }
+                }
+            },
+            _ => {}
+        }
     }
 
     fn on_timer(&mut self, _timer: TimerMsg, out: &mut Out<Self>) {
