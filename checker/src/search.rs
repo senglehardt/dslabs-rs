@@ -98,6 +98,13 @@ impl SearchState {
                     }
                 }
 
+                SearchState::drain_locals_to_quiescence(
+                    &mut next_state.nodes,
+                    &mut next_state.network,
+                    &mut next_state.timers,
+                    out.local_messages,
+                );
+
                 let step = StepDescription::MessageDelivered {
                     from: env.from.clone(),
                     to: env.to.clone(),
@@ -142,6 +149,13 @@ impl SearchState {
                             node_timers.add(timer.timer_json, timer.min_ms, timer.max_ms);
                         }
                     }
+
+                    SearchState::drain_locals_to_quiescence(
+                        &mut next_state.nodes,
+                        &mut next_state.network,
+                        &mut next_state.timers,
+                        out.local_messages,
+                    );
 
                     let step = StepDescription::TimerFired {
                         addr: addr.clone(),

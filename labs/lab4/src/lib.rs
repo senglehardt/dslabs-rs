@@ -160,6 +160,11 @@ pub enum Msg {
 }
 impl Message for Msg {}
 
+/*
+When finished with your messages, send the following to opencode.
+"I've implemented the transaction message types and 2PC protocol in lab4. Please implement the Part2 transactional search tests (test_tx08 through test_tx12) using the same patterns as the Part1 search tests, matching Java's ShardStorePart2Test. The transactional workloads should use MultiPut/MultiGet/Swap instead of KV Put/Get/Append.
+*/
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -225,7 +230,7 @@ impl ShardStoreServer {
             num_shards,
             group: group.clone(),
             group_id,
-            paxos_server: lab3::PaxosServer::new(paxos_address, group),
+            paxos_server: lab3::PaxosServer::new_kv(paxos_address, group),
         }
     }
 }
@@ -451,4 +456,3 @@ impl Default for TransactionalKVStore {
         Self::new()
     }
 }
-

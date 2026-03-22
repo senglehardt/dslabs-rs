@@ -158,7 +158,7 @@ pub enum Msg {
 }
 
 // Timers (students add more)
-pub struct ClientTimer;
+pub struct ClientTimer { pub seq_num: u64 };
 pub struct QueryTimer;
 pub enum TimerMsg { ClientTimer(ClientTimer), QueryTimer(QueryTimer), /* TODO */ }
 

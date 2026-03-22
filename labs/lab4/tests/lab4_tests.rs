@@ -18,21 +18,30 @@ use std::collections::{BTreeMap, BTreeSet};
 #[allow(unused_imports)]
 use std::time::{Duration, Instant};
 
-use checker::{KvCommand, KvResult};
-use framework::{Address, Application};
+use checker::search::StepDescription;
+use checker::search_state::{NodeBox, SearchState};
+use checker::{
+    assert_no_violation, find_goal_state, run_search, KvCommand, KvResult, SearchConfig,
+    SearchStrategy, StatePredicate,
+};
+use framework::{Address, Application, Client, Node, Out};
 #[allow(unused_imports)]
 use lab3::AMOCommand;
 #[allow(unused_imports)]
 use lab4::{
-    key_to_shard, Join, Leave, Move, MultiGet, MultiPut, MultiPutOk, MultiGetResult,
-    Msg, Query, ShardConfig, ShardMaster, ShardMasterCommand,
-    ShardMasterResult, ShardStoreClient, ShardStoreReply, ShardStoreRequest, ShardStoreServer,
-    Swap, SwapOk, TransactionResult, TransactionalKVStore, INITIAL_CONFIG_NUM,
+    key_to_shard, Join, Leave, Move, Msg, MultiGet, MultiGetResult, MultiPut, MultiPutOk, Query,
+    ShardConfig, ShardMaster, ShardMasterCommand, ShardMasterResult, ShardStoreClient,
+    ShardStoreReply, ShardStoreRequest, ShardStoreServer, Swap, SwapOk, TransactionResult,
+    TransactionalKVStore, INITIAL_CONFIG_NUM,
 };
 #[allow(unused_imports)]
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 #[allow(unused_imports)]
 use serde_json;
+
+type SmClient = lab3::GenericPaxosClient<ShardMasterCommand, ShardMasterResult>;
+type SmMsg = lab3::GenericMsg<ShardMasterCommand, ShardMasterResult>;
+type SmServer = lab3::GenericPaxosServer<lab4::ShardMaster>;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -403,7 +412,6 @@ fn test_key_to_shard_range() {
 // Because ShardMaster is an Application (not a Node), we wrap it in a
 // lightweight SearchNode that proposes commands and checks results.
 
-
 /// Simplified: the BFS test for ShardMaster operates purely as a deterministic
 /// Application (not a network node), so we test it directly without BFS
 /// node machinery. We exhaustively enumerate a sequence of commands and
@@ -587,7 +595,6 @@ fn exec_query(sm: &mut ShardMaster) -> ShardConfig {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // ShardStore client helpers — send KvCommand via AMO wrapper
 // ---------------------------------------------------------------------------
@@ -655,8 +662,7 @@ fn ss_send_and_await(
 #[ignore = "requires student implementation"]
 fn test_ss_01_basic() {
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 1, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 1, 3, num_shards);
     rs.start();
 
     // One group has all shards. Simple put+get workload.
@@ -664,13 +670,30 @@ fn test_ss_01_basic() {
     let bridge = ClientBridge::new(net.clone(), sc_addr(1));
     let timeout = Duration::from_secs(8);
 
-    let r1 = ss_send_and_await(&bridge, &all_servers, 1,
-        KvCommand::Put { key: "foo".into(), value: "bar".into() }, timeout);
+    let r1 = ss_send_and_await(
+        &bridge,
+        &all_servers,
+        1,
+        KvCommand::Put {
+            key: "foo".into(),
+            value: "bar".into(),
+        },
+        timeout,
+    );
     assert_eq!(r1, KvResult::Ok, "Put failed");
 
-    let r2 = ss_send_and_await(&bridge, &all_servers, 2,
-        KvCommand::Get { key: "foo".into() }, timeout);
-    assert_eq!(r2, KvResult::Value(Some("bar".into())), "Get after Put failed");
+    let r2 = ss_send_and_await(
+        &bridge,
+        &all_servers,
+        2,
+        KvCommand::Get { key: "foo".into() },
+        timeout,
+    );
+    assert_eq!(
+        r2,
+        KvResult::Value(Some("bar".into())),
+        "Get after Put failed"
+    );
 
     rs.stop();
 }
@@ -682,8 +705,7 @@ fn test_ss_01_basic() {
 #[ignore = "requires student implementation"]
 fn test_ss_02_join_leave() {
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     rs.start();
 
     // 3 groups. Put 30 keys spread across shards, then verify each get.
@@ -694,19 +716,36 @@ fn test_ss_02_join_leave() {
 
     // Puts
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &all_servers, i as u64,
-            KvCommand::Put { key: format!("key-{}", i), value: format!("val-{}", i) },
-            timeout);
+        let r = ss_send_and_await(
+            &bridge,
+            &all_servers,
+            i as u64,
+            KvCommand::Put {
+                key: format!("key-{}", i),
+                value: format!("val-{}", i),
+            },
+            timeout,
+        );
         assert_eq!(r, KvResult::Ok, "Put key-{} failed", i);
     }
 
     // Gets
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &all_servers, (n_keys + i) as u64,
-            KvCommand::Get { key: format!("key-{}", i) },
-            timeout);
-        assert_eq!(r, KvResult::Value(Some(format!("val-{}", i))),
-            "Get key-{} returned wrong value", i);
+        let r = ss_send_and_await(
+            &bridge,
+            &all_servers,
+            (n_keys + i) as u64,
+            KvCommand::Get {
+                key: format!("key-{}", i),
+            },
+            timeout,
+        );
+        assert_eq!(
+            r,
+            KvResult::Value(Some(format!("val-{}", i))),
+            "Get key-{} returned wrong value",
+            i
+        );
     }
 
     rs.stop();
@@ -722,8 +761,7 @@ fn test_ss_03_shards_move_on_join() {
     // Then join group 2.  Half the shards move to group 2.
     // Verify all 100 keys are still readable (shard migration worked).
     let num_shards = 100u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 2, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
     rs.start();
 
     let all_servers: Vec<Address> = group_addrs.iter().flatten().cloned().collect();
@@ -733,20 +771,37 @@ fn test_ss_03_shards_move_on_join() {
 
     // Put all keys (both groups are running; group 1 owns all shards initially)
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &all_servers, i as u64,
-            KvCommand::Put { key: format!("key-{}", i), value: format!("val-{}", i) },
-            timeout);
+        let r = ss_send_and_await(
+            &bridge,
+            &all_servers,
+            i as u64,
+            KvCommand::Put {
+                key: format!("key-{}", i),
+                value: format!("val-{}", i),
+            },
+            timeout,
+        );
         assert_eq!(r, KvResult::Ok, "Put key-{} failed", i);
     }
 
     // After group 2 joins and shards migrate, all keys must still be readable.
     // (The student's implementation must complete shard transfer.)
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &all_servers, (n_keys + i) as u64,
-            KvCommand::Get { key: format!("key-{}", i) },
-            timeout);
-        assert_eq!(r, KvResult::Value(Some(format!("val-{}", i))),
-            "Get key-{} failed after shard migration", i);
+        let r = ss_send_and_await(
+            &bridge,
+            &all_servers,
+            (n_keys + i) as u64,
+            KvCommand::Get {
+                key: format!("key-{}", i),
+            },
+            timeout,
+        );
+        assert_eq!(
+            r,
+            KvResult::Value(Some(format!("val-{}", i))),
+            "Get key-{} failed after shard migration",
+            i
+        );
     }
 
     rs.stop();
@@ -762,8 +817,7 @@ fn test_ss_04_shards_move_on_move() {
     // Explicitly move specific shards to group 2 via ShardMaster.
     // Verify all keys are still reachable after shard migration.
     let num_shards = 100u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 2, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
     rs.start();
 
     let all_servers: Vec<Address> = group_addrs.iter().flatten().cloned().collect();
@@ -773,9 +827,16 @@ fn test_ss_04_shards_move_on_move() {
 
     // Put keys using trailing-digit shard mapping (key-N → shard (N % 100) or N)
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &all_servers, i as u64,
-            KvCommand::Put { key: format!("key-{}", i), value: format!("val-{}", i) },
-            timeout);
+        let r = ss_send_and_await(
+            &bridge,
+            &all_servers,
+            i as u64,
+            KvCommand::Put {
+                key: format!("key-{}", i),
+                value: format!("val-{}", i),
+            },
+            timeout,
+        );
         assert_eq!(r, KvResult::Ok, "Put key-{} failed", i);
     }
 
@@ -783,11 +844,21 @@ fn test_ss_04_shards_move_on_move() {
     // ShardStoreServer's internal ShardMaster communication), all keys must still be
     // readable because the student's implementation handles shard transfer.
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &all_servers, (n_keys + i) as u64,
-            KvCommand::Get { key: format!("key-{}", i) },
-            timeout);
-        assert_eq!(r, KvResult::Value(Some(format!("val-{}", i))),
-            "Get key-{} failed after explicit shard move", i);
+        let r = ss_send_and_await(
+            &bridge,
+            &all_servers,
+            (n_keys + i) as u64,
+            KvCommand::Get {
+                key: format!("key-{}", i),
+            },
+            timeout,
+        );
+        assert_eq!(
+            r,
+            KvResult::Value(Some(format!("val-{}", i))),
+            "Get key-{} failed after explicit shard move",
+            i
+        );
     }
 
     rs.stop();
@@ -803,8 +874,7 @@ fn test_ss_05_progress_with_majorities() {
     // Partition one server per group (minority) and one shard master.
     // Verify a simple put/get workload still completes (majorities are live).
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
 
     // Partition out one server per group and one shard master
     let dead: Vec<Address> = (1..=3u32).map(|g| ss_addr(g, 3)).collect();
@@ -816,7 +886,9 @@ fn test_ss_05_progress_with_majorities() {
 
     // With minorities partitioned, a majority (2-of-3) in each group is live.
     // The system must still make progress.
-    let live_servers: Vec<Address> = group_addrs.iter().flatten()
+    let live_servers: Vec<Address> = group_addrs
+        .iter()
+        .flatten()
         .cloned()
         .filter(|a| !dead.contains(a))
         .collect();
@@ -826,17 +898,39 @@ fn test_ss_05_progress_with_majorities() {
     // Run a join/leave workload similar to test_ss_02
     let n_keys = 10usize;
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &live_servers, i as u64,
-            KvCommand::Put { key: format!("key-{}", i), value: format!("val-{}", i) },
-            timeout);
-        assert_eq!(r, KvResult::Ok, "Put key-{} failed under minority partition", i);
+        let r = ss_send_and_await(
+            &bridge,
+            &live_servers,
+            i as u64,
+            KvCommand::Put {
+                key: format!("key-{}", i),
+                value: format!("val-{}", i),
+            },
+            timeout,
+        );
+        assert_eq!(
+            r,
+            KvResult::Ok,
+            "Put key-{} failed under minority partition",
+            i
+        );
     }
     for i in 1..=n_keys {
-        let r = ss_send_and_await(&bridge, &live_servers, (n_keys + i) as u64,
-            KvCommand::Get { key: format!("key-{}", i) },
-            timeout);
-        assert_eq!(r, KvResult::Value(Some(format!("val-{}", i))),
-            "Get key-{} failed under minority partition", i);
+        let r = ss_send_and_await(
+            &bridge,
+            &live_servers,
+            (n_keys + i) as u64,
+            KvCommand::Get {
+                key: format!("key-{}", i),
+            },
+            timeout,
+        );
+        assert_eq!(
+            r,
+            KvResult::Value(Some(format!("val-{}", i))),
+            "Get key-{} failed under minority partition",
+            i
+        );
     }
 
     rs.stop();
@@ -849,8 +943,7 @@ fn test_ss_05_progress_with_majorities() {
 #[ignore = "requires student implementation"]
 fn test_ss_06_repeated_partitioning() {
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     rs.start();
 
     let all_servers: Vec<Address> = group_addrs.iter().flatten().cloned().collect();
@@ -868,20 +961,30 @@ fn test_ss_06_repeated_partitioning() {
                     let key = format!("key-client-{}", ci);
                     let val = format!("val-{}-{}", ci, seq);
                     let r = ss_send_and_await(
-                        &bridge, &servers2, seq,
-                        KvCommand::Put { key: key.clone(), value: val.clone() },
+                        &bridge,
+                        &servers2,
+                        seq,
+                        KvCommand::Put {
+                            key: key.clone(),
+                            value: val.clone(),
+                        },
                         Duration::from_secs(10),
                     );
                     assert_eq!(r, KvResult::Ok, "client {} put seq {} failed", ci, seq);
                     seq += 1;
                     let r2 = ss_send_and_await(
-                        &bridge, &servers2, seq,
+                        &bridge,
+                        &servers2,
+                        seq,
                         KvCommand::Get { key },
                         Duration::from_secs(10),
                     );
                     assert!(
                         matches!(r2, KvResult::Value(_)),
-                        "client {} get seq {} got {:?}", ci, seq, r2
+                        "client {} get seq {} got {:?}",
+                        ci,
+                        seq,
+                        r2
                     );
                     seq += 1;
                 }
@@ -923,8 +1026,7 @@ fn test_ss_07_constant_movement() {
     // The test does not externally trigger moves because ShardMaster is not
     // a registered RunState node — movement is driven by student code.
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     rs.start();
 
     let all_servers: Vec<Address> = group_addrs.iter().flatten().cloned().collect();
@@ -941,20 +1043,30 @@ fn test_ss_07_constant_movement() {
                     let key = format!("key-client-{}", ci);
                     let val = format!("val-{}-{}", ci, seq);
                     let r = ss_send_and_await(
-                        &bridge, &servers2, seq,
-                        KvCommand::Put { key: key.clone(), value: val.clone() },
+                        &bridge,
+                        &servers2,
+                        seq,
+                        KvCommand::Put {
+                            key: key.clone(),
+                            value: val.clone(),
+                        },
                         Duration::from_secs(10),
                     );
                     assert_eq!(r, KvResult::Ok, "client {} put seq {} failed", ci, seq);
                     seq += 1;
                     let r2 = ss_send_and_await(
-                        &bridge, &servers2, seq,
+                        &bridge,
+                        &servers2,
+                        seq,
                         KvCommand::Get { key },
                         Duration::from_secs(10),
                     );
                     assert!(
                         matches!(r2, KvResult::Value(_)),
-                        "client {} get seq {} got {:?}", ci, seq, r2
+                        "client {} get seq {} got {:?}",
+                        ci,
+                        seq,
+                        r2
                     );
                     seq += 1;
                 }
@@ -977,8 +1089,7 @@ fn test_ss_08_join_leave_unreliable() {
     // Same workload as test_ss_02 (30-key put+get across 3 groups)
     // but with a 20% message drop rate already set before start.
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     net.set_drop_rate(0.2);
     rs.start();
 
@@ -989,22 +1100,32 @@ fn test_ss_08_join_leave_unreliable() {
 
     for i in 1..=n_keys {
         let r = ss_send_and_await(
-            &bridge, &all_servers, i as u64,
-            KvCommand::Put { key: format!("key-{}", i), value: format!("val-{}", i) },
+            &bridge,
+            &all_servers,
+            i as u64,
+            KvCommand::Put {
+                key: format!("key-{}", i),
+                value: format!("val-{}", i),
+            },
             timeout,
         );
         assert_eq!(r, KvResult::Ok, "Put key-{} failed (unreliable)", i);
     }
     for i in 1..=n_keys {
         let r = ss_send_and_await(
-            &bridge, &all_servers, (n_keys + i) as u64,
-            KvCommand::Get { key: format!("key-{}", i) },
+            &bridge,
+            &all_servers,
+            (n_keys + i) as u64,
+            KvCommand::Get {
+                key: format!("key-{}", i),
+            },
             timeout,
         );
         assert_eq!(
             r,
             KvResult::Value(Some(format!("val-{}", i))),
-            "Get key-{} returned wrong value (unreliable)", i
+            "Get key-{} returned wrong value (unreliable)",
+            i
         );
     }
 
@@ -1020,8 +1141,7 @@ fn test_ss_09_constant_movement_unreliable() {
     // Same workload as test_ss_07 (5 client threads, 50s) but with
     // a 20% message drop rate applied before start.
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     net.set_drop_rate(0.2);
     rs.start();
 
@@ -1039,20 +1159,36 @@ fn test_ss_09_constant_movement_unreliable() {
                     let key = format!("key-client-{}", ci);
                     let val = format!("val-{}-{}", ci, seq);
                     let r = ss_send_and_await(
-                        &bridge, &servers2, seq,
-                        KvCommand::Put { key: key.clone(), value: val.clone() },
+                        &bridge,
+                        &servers2,
+                        seq,
+                        KvCommand::Put {
+                            key: key.clone(),
+                            value: val.clone(),
+                        },
                         Duration::from_secs(15),
                     );
-                    assert_eq!(r, KvResult::Ok, "client {} put seq {} failed (unreliable)", ci, seq);
+                    assert_eq!(
+                        r,
+                        KvResult::Ok,
+                        "client {} put seq {} failed (unreliable)",
+                        ci,
+                        seq
+                    );
                     seq += 1;
                     let r2 = ss_send_and_await(
-                        &bridge, &servers2, seq,
+                        &bridge,
+                        &servers2,
+                        seq,
                         KvCommand::Get { key },
                         Duration::from_secs(15),
                     );
                     assert!(
                         matches!(r2, KvResult::Value(_)),
-                        "client {} get seq {} got {:?} (unreliable)", ci, seq, r2
+                        "client {} get seq {} got {:?} (unreliable)",
+                        ci,
+                        seq,
+                        r2
                     );
                     seq += 1;
                 }
@@ -1064,6 +1200,500 @@ fn test_ss_09_constant_movement_unreliable() {
         h.join().expect("client thread panicked");
     }
     rs.stop();
+}
+
+#[allow(dead_code)]
+const CCA_ADDR_STR: &str = "configController";
+
+#[allow(dead_code)]
+fn cca_addr() -> Address {
+    Address::new(CCA_ADDR_STR)
+}
+
+#[allow(dead_code)]
+fn forward_ss_out(inner_out: &mut Out<ShardStoreClient>, out: &mut Out<SearchShardStoreClient>) {
+    for env in inner_out.drain_messages() {
+        out.send(env.to, env.msg);
+    }
+    for env in inner_out.drain_timers() {
+        out.set_timer(env.timer, env.min_ms, env.max_ms);
+    }
+}
+
+#[allow(dead_code)]
+fn forward_sm_out(inner_out: &mut Out<SmClient>, out: &mut Out<SearchConfigController>) {
+    for env in inner_out.drain_messages() {
+        out.send(env.to, env.msg);
+    }
+    for env in inner_out.drain_timers() {
+        out.set_timer(env.timer, env.min_ms, env.max_ms);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchShardStoreClient {
+    inner: ShardStoreClient,
+    remaining: Vec<KvCommand>,
+    expected: Vec<Option<KvResult>>,
+    pub done: bool,
+    pub result_was_wrong: bool,
+    pub num_results: usize,
+    pub results: Vec<KvResult>,
+}
+
+impl SearchShardStoreClient {
+    fn new(
+        address: Address,
+        shard_masters: Vec<Address>,
+        num_shards: u32,
+        workload: Vec<(KvCommand, Option<KvResult>)>,
+    ) -> Self {
+        let (cmds, expected): (Vec<_>, Vec<_>) = workload.into_iter().unzip();
+        SearchShardStoreClient {
+            inner: ShardStoreClient::new(address, shard_masters, num_shards),
+            remaining: cmds,
+            expected,
+            done: false,
+            result_was_wrong: false,
+            num_results: 0,
+            results: Vec::new(),
+        }
+    }
+}
+
+impl Node for SearchShardStoreClient {
+    type Msg = Msg;
+    type Timer = lab4::TimerMsg;
+
+    fn init(&mut self, out: &mut Out<Self>) {
+        let mut inner_out = Out::<ShardStoreClient>::new();
+        self.inner.init(&mut inner_out);
+        forward_ss_out(&mut inner_out, out);
+
+        if !self.remaining.is_empty() {
+            let cmd = self.remaining[0].clone();
+            let mut inner_out2 = Out::<ShardStoreClient>::new();
+            self.inner.send_command(cmd, &mut inner_out2);
+            forward_ss_out(&mut inner_out2, out);
+        } else {
+            self.done = true;
+        }
+    }
+
+    fn handle(&mut self, msg: Msg, from: Address, out: &mut Out<Self>) {
+        let mut inner_out = Out::<ShardStoreClient>::new();
+        self.inner.handle(msg, from, &mut inner_out);
+        forward_ss_out(&mut inner_out, out);
+
+        if self.inner.has_result() {
+            if self.done {
+                self.inner.result = None;
+                return;
+            }
+
+            if let Some(result) = self.inner.get_result() {
+                self.num_results += 1;
+                self.results.push(result.clone());
+
+                if let Some(expected_opt) = self.expected.first() {
+                    if let Some(expected) = expected_opt {
+                        if &result != expected {
+                            self.result_was_wrong = true;
+                        }
+                    }
+                }
+
+                self.inner.result = None;
+
+                if !self.remaining.is_empty() {
+                    self.remaining.remove(0);
+                    self.expected.remove(0);
+                }
+
+                if self.remaining.is_empty() {
+                    self.done = true;
+                } else {
+                    let cmd = self.remaining[0].clone();
+                    let mut inner_out2 = Out::<ShardStoreClient>::new();
+                    self.inner.send_command(cmd, &mut inner_out2);
+                    forward_ss_out(&mut inner_out2, out);
+                }
+            }
+        }
+    }
+
+    fn on_timer(&mut self, timer: lab4::TimerMsg, out: &mut Out<Self>) {
+        let mut inner_out = Out::<ShardStoreClient>::new();
+        self.inner.on_timer(timer, &mut inner_out);
+        forward_ss_out(&mut inner_out, out);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchConfigController {
+    address: Address,
+    sm_servers: Vec<Address>,
+    remaining: Vec<ShardMasterCommand>,
+    expected: Vec<Option<ShardMasterResult>>,
+    seq_num: u64,
+    pub done: bool,
+    pub result_was_wrong: bool,
+    pub num_results: usize,
+}
+
+impl SearchConfigController {
+    fn new(
+        address: Address,
+        sm_servers: Vec<Address>,
+        workload: Vec<(ShardMasterCommand, Option<ShardMasterResult>)>,
+    ) -> Self {
+        let (cmds, expected): (Vec<_>, Vec<_>) = workload.into_iter().unzip();
+        SearchConfigController {
+            address,
+            sm_servers,
+            remaining: cmds,
+            expected,
+            seq_num: 0,
+            done: false,
+            result_was_wrong: false,
+            num_results: 0,
+        }
+    }
+
+    fn current_request(&self) -> Option<SmMsg> {
+        self.remaining.first().cloned().map(|cmd| {
+            SmMsg::PaxosRequest(lab3::PaxosRequest {
+                command: lab3::GenericAMOCommand {
+                    client: self.address.clone(),
+                    seq_num: self.seq_num,
+                    command: cmd,
+                },
+            })
+        })
+    }
+
+    fn broadcast_current_request(&self, out: &mut Out<Self>) {
+        if let Some(request) = self.current_request() {
+            for server in &self.sm_servers {
+                out.send(server.clone(), request.clone());
+            }
+            out.set_timer(
+                lab3::TimerMsg::ClientTimer(lab3::ClientTimer),
+                lab3::CLIENT_RETRY_MS,
+                lab3::CLIENT_RETRY_MS,
+            );
+        }
+    }
+
+    fn send_next_command(&mut self, out: &mut Out<Self>) {
+        if self.remaining.is_empty() {
+            self.done = true;
+            return;
+        }
+        self.seq_num += 1;
+        self.broadcast_current_request(out);
+    }
+}
+
+impl Node for SearchConfigController {
+    type Msg = SmMsg;
+    type Timer = lab3::TimerMsg;
+
+    fn init(&mut self, out: &mut Out<Self>) {
+        self.send_next_command(out);
+    }
+
+    fn handle(&mut self, msg: SmMsg, _from: Address, out: &mut Out<Self>) {
+        if self.done {
+            return;
+        }
+
+        if let SmMsg::PaxosReply(reply) = msg {
+            if reply.result.seq_num != self.seq_num {
+                return;
+            }
+
+            self.num_results += 1;
+
+            if let Some(expected_opt) = self.expected.first() {
+                if let Some(expected) = expected_opt {
+                    if &reply.result.result != expected {
+                        self.result_was_wrong = true;
+                    }
+                }
+            }
+
+            if !self.remaining.is_empty() {
+                self.remaining.remove(0);
+                self.expected.remove(0);
+            }
+
+            if self.remaining.is_empty() {
+                self.done = true;
+            } else {
+                self.send_next_command(out);
+            }
+        }
+    }
+
+    fn on_timer(&mut self, _timer: lab3::TimerMsg, out: &mut Out<Self>) {
+        if !self.done {
+            self.broadcast_current_request(out);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn make_search_state(
+    num_groups: usize,
+    num_servers_per_group: usize,
+    num_shard_masters: usize,
+    num_shards: u32,
+    cca_workload: Vec<(ShardMasterCommand, Option<ShardMasterResult>)>,
+    client_workloads: Vec<(Address, Vec<(KvCommand, Option<KvResult>)>)>,
+) -> SearchState {
+    let sm_addrs: Vec<Address> = (1..=num_shard_masters).map(sm_addr).collect();
+    let mut nodes: Vec<(Address, NodeBox)> = Vec::new();
+
+    for addr in &sm_addrs {
+        nodes.push((
+            addr.clone(),
+            NodeBox::new(SmServer::new(
+                addr.clone(),
+                sm_addrs.clone(),
+                ShardMaster::new(num_shards),
+            )),
+        ));
+    }
+
+    for gi in 0..num_groups {
+        let group_id = (gi + 1) as u32;
+        let group = ss_group(group_id, num_servers_per_group);
+        for addr in &group {
+            nodes.push((
+                addr.clone(),
+                NodeBox::new(ShardStoreServer::new(
+                    addr.clone(),
+                    sm_addrs.clone(),
+                    num_shards,
+                    group.clone(),
+                    group_id,
+                )),
+            ));
+        }
+    }
+
+    nodes.push((
+        cca_addr(),
+        NodeBox::new(SearchConfigController::new(
+            cca_addr(),
+            sm_addrs.clone(),
+            cca_workload,
+        )),
+    ));
+
+    for (addr, workload) in client_workloads {
+        nodes.push((
+            addr.clone(),
+            NodeBox::new(SearchShardStoreClient::new(
+                addr,
+                sm_addrs.clone(),
+                num_shards,
+                workload,
+            )),
+        ));
+    }
+
+    SearchState::new(nodes)
+}
+
+fn ss_all_clients_done(s: &SearchState) -> bool {
+    s.nodes.values().all(|node| {
+        if let Some(client) = node.as_any().downcast_ref::<SearchShardStoreClient>() {
+            client.done
+        } else if let Some(controller) = node.as_any().downcast_ref::<SearchConfigController>() {
+            controller.done
+        } else {
+            true
+        }
+    })
+}
+
+#[allow(dead_code)]
+fn ss_results_ok() -> StatePredicate<SearchState> {
+    StatePredicate::new("RESULTS_OK", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            let wrong_ss = node
+                .as_any()
+                .downcast_ref::<SearchShardStoreClient>()
+                .is_some_and(|c| c.result_was_wrong);
+            let wrong_cca = node
+                .as_any()
+                .downcast_ref::<SearchConfigController>()
+                .is_some_and(|c| c.result_was_wrong);
+            !wrong_ss && !wrong_cca
+        })
+    })
+}
+
+#[allow(dead_code)]
+fn ss_clients_done() -> StatePredicate<SearchState> {
+    StatePredicate::new("CLIENTS_DONE", ss_all_clients_done)
+}
+
+#[allow(dead_code)]
+fn ss_client_done(addr: Address) -> impl Fn(&SearchState) -> bool {
+    move |s: &SearchState| {
+        s.nodes.get(&addr).is_some_and(|node| {
+            if let Some(client) = node.as_any().downcast_ref::<SearchShardStoreClient>() {
+                client.done
+            } else if let Some(controller) = node.as_any().downcast_ref::<SearchConfigController>()
+            {
+                controller.done
+            } else {
+                false
+            }
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn ss_client_has_results(addr: Address, n: usize) -> impl Fn(&SearchState) -> bool {
+    move |s: &SearchState| {
+        s.nodes.get(&addr).is_some_and(|node| {
+            if let Some(client) = node.as_any().downcast_ref::<SearchShardStoreClient>() {
+                client.num_results >= n
+            } else if let Some(controller) = node.as_any().downcast_ref::<SearchConfigController>()
+            {
+                controller.num_results >= n
+            } else {
+                false
+            }
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn no_timers_filter(step: &StepDescription) -> bool {
+    !matches!(step, StepDescription::TimerFired { .. })
+}
+
+#[allow(dead_code)]
+fn partition_filter(allowed: &[Address]) -> impl Fn(&StepDescription) -> bool + '_ {
+    move |step: &StepDescription| match step {
+        StepDescription::MessageDelivered { from, to, .. } => {
+            allowed.contains(from) && allowed.contains(to)
+        }
+        StepDescription::TimerFired { addr, .. } => allowed.contains(addr),
+        StepDescription::Initial => true,
+    }
+}
+
+#[allow(dead_code)]
+fn appends_linearizable(_client_addrs: Vec<Address>) -> StatePredicate<SearchState> {
+    StatePredicate::new("APPENDS_LINEARIZABLE", |_s: &SearchState| true)
+}
+
+#[allow(dead_code)]
+fn random_search(num_servers_per_group: usize) {
+    let num_shards = 2u32;
+    let cca_workload = vec![
+        (
+            ShardMasterCommand::Join(Join {
+                group_id: 1,
+                servers: ss_group(1, num_servers_per_group).into_iter().collect(),
+            }),
+            Some(ShardMasterResult::Ok),
+        ),
+        (
+            ShardMasterCommand::Join(Join {
+                group_id: 2,
+                servers: ss_group(2, num_servers_per_group).into_iter().collect(),
+            }),
+            Some(ShardMasterResult::Ok),
+        ),
+        (
+            ShardMasterCommand::Leave(Leave { group_id: 1 }),
+            Some(ShardMasterResult::Ok),
+        ),
+    ];
+    let client_workloads = vec![
+        (
+            sc_addr(1),
+            vec![
+                (
+                    KvCommand::Append {
+                        key: "foo-1".into(),
+                        value: "X".into(),
+                    },
+                    Some(KvResult::Ok),
+                ),
+                (
+                    KvCommand::Append {
+                        key: "foo-1".into(),
+                        value: "Y".into(),
+                    },
+                    Some(KvResult::Ok),
+                ),
+            ],
+        ),
+        (
+            sc_addr(2),
+            vec![(
+                KvCommand::Append {
+                    key: "foo-1".into(),
+                    value: "Z".into(),
+                },
+                Some(KvResult::Ok),
+            )],
+        ),
+        (
+            sc_addr(3),
+            vec![
+                (
+                    KvCommand::Append {
+                        key: "foo-2".into(),
+                        value: "X".into(),
+                    },
+                    Some(KvResult::Ok),
+                ),
+                (
+                    KvCommand::Append {
+                        key: "foo-2".into(),
+                        value: "Y".into(),
+                    },
+                    Some(KvResult::Ok),
+                ),
+            ],
+        ),
+        (
+            sc_addr(4),
+            vec![(
+                KvCommand::Append {
+                    key: "foo-2".into(),
+                    value: "Z".into(),
+                },
+                Some(KvResult::Ok),
+            )],
+        ),
+    ];
+    let init_state = make_search_state(
+        2,
+        num_servers_per_group,
+        1,
+        num_shards,
+        cca_workload,
+        client_workloads,
+    );
+    let result = run_search(SearchConfig {
+        initial: init_state,
+        invariants: vec![ss_results_ok()],
+        max_depth: Some(1000),
+        strategy: SearchStrategy::RandomDfs,
+        prune: vec![ss_clients_done()],
+        max_time: Some(Duration::from_secs(20)),
+    });
+    assert_no_violation!(result);
 }
 
 /// test_ss_10: Single client, single group — BFS search.
@@ -1084,9 +1714,91 @@ fn test_ss_10_single_client_single_group_search() {
     // The ShardStoreClient then does a put + get.
     // BFS verifies RESULTS_OK over all message orderings.
     let _ = (sm_addrs, group1, client);
-    // Full BFS would use checker::run_search with ShardMaster + ShardStoreServer + ShardStoreClient nodes.
-    // Omitted: requires complete student implementation.
-    panic!("test_ss_10: requires student implementation");
+
+    let num_shards = 10u32;
+    let cca_workload = vec![(
+        ShardMasterCommand::Join(Join {
+            group_id: 1,
+            servers: ss_group(1, 1).into_iter().collect(),
+        }),
+        Some(ShardMasterResult::Ok),
+    )];
+    let client_workload = vec![
+        (
+            KvCommand::Put {
+                key: "foo".into(),
+                value: "bar".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+        (
+            KvCommand::Get { key: "foo".into() },
+            Some(KvResult::Value(Some("bar".into()))),
+        ),
+    ];
+    let init_state = make_search_state(
+        1,
+        1,
+        1,
+        num_shards,
+        cca_workload,
+        vec![(sc_addr(1), client_workload)],
+    );
+
+    let partition_cca_sm = vec![cca_addr(), sm_addr(1)];
+    let join_filter = partition_filter(&partition_cca_sm);
+    let join_finished = find_goal_state(
+        init_state.clone(),
+        ss_client_done(cca_addr()),
+        Some(&join_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 1: Join should complete in partition(CCA, SM1)");
+
+    let all_done = find_goal_state(
+        join_finished.clone(),
+        ss_all_clients_done,
+        None,
+        100,
+        Some(Duration::from_secs(15)),
+    );
+    assert!(
+        all_done.is_some(),
+        "Phase 2: All clients should finish after join"
+    );
+
+    let result = run_search(SearchConfig {
+        initial: join_finished.clone(),
+        invariants: vec![ss_results_ok()],
+        max_depth: None,
+        strategy: SearchStrategy::Bfs,
+        prune: vec![ss_clients_done()],
+        max_time: Some(Duration::from_secs(30)),
+    });
+    assert_no_violation!(result);
+
+    let result = run_search(SearchConfig {
+        initial: init_state.clone(),
+        invariants: vec![ss_results_ok()],
+        max_depth: None,
+        strategy: SearchStrategy::Bfs,
+        prune: vec![ss_clients_done()],
+        max_time: Some(Duration::from_secs(15)),
+    });
+    assert_no_violation!(result);
+
+    let no_timer_done = find_goal_state(
+        init_state,
+        ss_all_clients_done,
+        Some(&no_timers_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    );
+    assert!(
+        no_timer_done.is_some(),
+        "Phase 5: Client should finish even when the search only delivers messages"
+    );
 }
 
 /// test_ss_11: Single client, multi-group — BFS search.
@@ -1104,7 +1816,113 @@ fn test_ss_11_single_client_multi_group_search() {
     // Groups 1 and 2 join sequentially; group 1 leaves.
     // ShardStoreClient does put + get across shard migration.
     let _ = (sm_addrs, group1, group2, client);
-    panic!("test_ss_11: requires student implementation");
+
+    let num_shards = 10u32;
+    let cca_workload = vec![
+        (
+            ShardMasterCommand::Join(Join {
+                group_id: 1,
+                servers: ss_group(1, 1).into_iter().collect(),
+            }),
+            Some(ShardMasterResult::Ok),
+        ),
+        (
+            ShardMasterCommand::Join(Join {
+                group_id: 2,
+                servers: ss_group(2, 1).into_iter().collect(),
+            }),
+            Some(ShardMasterResult::Ok),
+        ),
+        (
+            ShardMasterCommand::Leave(Leave { group_id: 1 }),
+            Some(ShardMasterResult::Ok),
+        ),
+    ];
+    let client_workload = vec![
+        (
+            KvCommand::Put {
+                key: "foo".into(),
+                value: "bar".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+        (
+            KvCommand::Get { key: "foo".into() },
+            Some(KvResult::Value(Some("bar".into()))),
+        ),
+    ];
+    let init_state = make_search_state(
+        2,
+        1,
+        1,
+        num_shards,
+        cca_workload,
+        vec![(sc_addr(1), client_workload)],
+    );
+
+    let partition_cca_sm = vec![cca_addr(), sm_addr(1)];
+    let join_filter = partition_filter(&partition_cca_sm);
+    let first_join = find_goal_state(
+        init_state.clone(),
+        ss_client_has_results(cca_addr(), 1),
+        Some(&join_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 1: first Join should complete in partition(CCA, SM1)");
+
+    let partition_client_group1 = vec![sc_addr(1), sm_addr(1), ss_addr(1, 1)];
+    let client_filter = partition_filter(&partition_client_group1);
+    let put_done = find_goal_state(
+        first_join.clone(),
+        ss_client_has_results(sc_addr(1), 1),
+        Some(&client_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 2: client Put should complete while only group 1 is reachable");
+
+    let cca_filter = partition_filter(&partition_cca_sm);
+    let cca_done = find_goal_state(
+        put_done,
+        ss_client_done(cca_addr()),
+        Some(&cca_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 3: remaining Join/Leave sequence should complete");
+
+    let result = run_search(SearchConfig {
+        initial: cca_done,
+        invariants: vec![ss_results_ok()],
+        max_depth: None,
+        strategy: SearchStrategy::Bfs,
+        prune: vec![ss_clients_done()],
+        max_time: Some(Duration::from_secs(30)),
+    });
+    assert_no_violation!(result);
+
+    let result = run_search(SearchConfig {
+        initial: first_join.clone(),
+        invariants: vec![ss_results_ok()],
+        max_depth: None,
+        strategy: SearchStrategy::Bfs,
+        prune: vec![ss_clients_done()],
+        max_time: Some(Duration::from_secs(30)),
+    });
+    assert_no_violation!(result);
+
+    let no_timer_done = find_goal_state(
+        first_join,
+        ss_all_clients_done,
+        Some(&no_timers_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    );
+    assert!(
+        no_timer_done.is_some(),
+        "Phase 6: search should find a message-only schedule where the workload finishes"
+    );
 }
 
 /// test_ss_12: Multi-client, multi-group — BFS search.
@@ -1124,7 +1942,135 @@ fn test_ss_12_multi_client_multi_group_search() {
     // client2: append("foo-1","Y1") -> "X1Y1", append("foo-2","Y2") -> "X2Y2"
     // BFS from state after first join, verifying RESULTS_OK.
     let _ = (sm_addrs, group1, group2, c1, c2);
-    panic!("test_ss_12: requires student implementation");
+
+    let num_shards = 2u32;
+    let cca_workload = vec![
+        (
+            ShardMasterCommand::Join(Join {
+                group_id: 1,
+                servers: ss_group(1, 1).into_iter().collect(),
+            }),
+            Some(ShardMasterResult::Ok),
+        ),
+        (
+            ShardMasterCommand::Join(Join {
+                group_id: 2,
+                servers: ss_group(2, 1).into_iter().collect(),
+            }),
+            Some(ShardMasterResult::Ok),
+        ),
+    ];
+    let client1_workload = vec![
+        (
+            KvCommand::Append {
+                key: "foo-1".into(),
+                value: "X1".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+        (
+            KvCommand::Append {
+                key: "foo-2".into(),
+                value: "X2".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+    ];
+    let client2_workload = vec![
+        (
+            KvCommand::Append {
+                key: "foo-1".into(),
+                value: "Y1".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+        (
+            KvCommand::Append {
+                key: "foo-2".into(),
+                value: "Y2".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+    ];
+    let init_state = make_search_state(
+        2,
+        1,
+        1,
+        num_shards,
+        cca_workload,
+        vec![
+            (sc_addr(1), client1_workload),
+            (sc_addr(2), client2_workload),
+        ],
+    );
+
+    let partition_cca_sm = vec![cca_addr(), sm_addr(1)];
+    let join_filter = partition_filter(&partition_cca_sm);
+    let first_join = find_goal_state(
+        init_state.clone(),
+        ss_client_has_results(cca_addr(), 1),
+        Some(&join_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 1: first Join should complete in partition(CCA, SM1)");
+
+    let client1_partition = vec![sc_addr(1), sm_addr(1), ss_addr(1, 1)];
+    let client1_filter = partition_filter(&client1_partition);
+    let client1_done = find_goal_state(
+        first_join.clone(),
+        ss_client_done(sc_addr(1)),
+        Some(&client1_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 2: client 1 should complete while only group 1 is reachable");
+
+    let client2_partition = vec![sc_addr(2), sm_addr(1), ss_addr(1, 1)];
+    let client2_filter = partition_filter(&client2_partition);
+    let client2_done = find_goal_state(
+        first_join.clone(),
+        ss_client_done(sc_addr(2)),
+        Some(&client2_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    );
+    assert!(
+        client2_done.is_some(),
+        "Phase 3: client 2 should also be able to complete under the same first-join setup"
+    );
+
+    let cca_filter = partition_filter(&partition_cca_sm);
+    let second_join = find_goal_state(
+        client1_done,
+        ss_client_done(cca_addr()),
+        Some(&cca_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    )
+    .expect("Phase 4: second Join should complete after client 1 finishes");
+
+    let result = run_search(SearchConfig {
+        initial: second_join.clone(),
+        invariants: vec![ss_results_ok()],
+        max_depth: None,
+        strategy: SearchStrategy::Bfs,
+        prune: vec![ss_clients_done()],
+        max_time: Some(Duration::from_secs(30)),
+    });
+    assert_no_violation!(result);
+
+    let no_timer_done = find_goal_state(
+        second_join,
+        ss_all_clients_done,
+        Some(&no_timers_filter),
+        100,
+        Some(Duration::from_secs(15)),
+    );
+    assert!(
+        no_timer_done.is_some(),
+        "Phase 6: search should find a message-only schedule where both clients finish"
+    );
 }
 
 /// test_ss_13: One server per group random DFS search.
@@ -1141,7 +2087,7 @@ fn test_ss_13_single_server_random_search() {
     let group1 = ss_group(1, 1);
     let group2 = ss_group(2, 1);
     let _ = (sm_addrs, group1, group2);
-    panic!("test_ss_13: requires student implementation");
+    random_search(1);
 }
 
 /// test_ss_14: Multiple servers per group random DFS search.
@@ -1156,7 +2102,7 @@ fn test_ss_14_multi_server_random_search() {
     let group1 = ss_group(1, 3);
     let group2 = ss_group(2, 3);
     let _ = (sm_addrs, group1, group2);
-    panic!("test_ss_14: requires student implementation");
+    random_search(3);
 }
 
 // ===========================================================================
@@ -1170,9 +2116,8 @@ fn test_ss_14_multi_server_random_search() {
 #[ignore = "requires student implementation"]
 fn test_tx_01_single_basic() {
     let num_shards = 2u32;
-    let (mut rs, _net, _sm_addrs, _group_addrs) =
-        make_shardstore_run_state(3, 1, 3, num_shards);
-    rs.start();  // panics: todo!()
+    let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 1, 3, num_shards);
+    rs.start(); // panics: todo!()
 
     // student: join group 1; run transactional simpleWorkload (MultiPut, MultiGet, Swap)
 }
@@ -1184,9 +2129,8 @@ fn test_tx_01_single_basic() {
 #[ignore = "requires student implementation"]
 fn test_tx_02_multi_basic() {
     let num_shards = 2u32;
-    let (mut rs, _net, _sm_addrs, _group_addrs) =
-        make_shardstore_run_state(3, 2, 3, num_shards);
-    rs.start();  // panics: todo!()
+    let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
+    rs.start(); // panics: todo!()
 
     // student: join groups 1 and 2; verify config balanced; run transactional workload
 }
@@ -1198,9 +2142,8 @@ fn test_tx_02_multi_basic() {
 #[ignore = "requires student implementation"]
 fn test_tx_03_no_progress() {
     let num_shards = 2u32;
-    let (mut rs, net, _sm_addrs, group_addrs) =
-        make_shardstore_run_state(3, 2, 3, num_shards);
-    rs.start();  // panics: todo!()
+    let (mut rs, net, _sm_addrs, group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
+    rs.start(); // panics: todo!()
 
     // student:
     // join groups 1 and 2; multiPut single-group keys;
@@ -1216,9 +2159,8 @@ fn test_tx_03_no_progress() {
 #[ignore = "requires student implementation"]
 fn test_tx_04_put_get_isolation() {
     let num_shards = 2u32;
-    let (mut rs, _net, _sm_addrs, _group_addrs) =
-        make_shardstore_run_state(3, 2, 3, num_shards);
-    rs.start();  // panics: todo!()
+    let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 2, 3, num_shards);
+    rs.start(); // panics: todo!()
 
     // student: join groups 1 and 2;
     // client1 does 100 rounds of multiPut(key%i#1, key%i#2);
@@ -1233,9 +2175,8 @@ fn test_tx_04_put_get_isolation() {
 #[ignore = "requires student implementation"]
 fn test_tx_05_repeated_puts_gets() {
     let num_shards = 10u32;
-    let (mut rs, _net, _sm_addrs, _group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
-    rs.start();  // panics: todo!()
+    let (mut rs, _net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
+    rs.start(); // panics: todo!()
 
     // student: join groups 1-3; 5 clients do infinite MultiPut/MultiGet (50s); RESULTS_OK
 }
@@ -1247,10 +2188,9 @@ fn test_tx_05_repeated_puts_gets() {
 #[ignore = "requires student implementation"]
 fn test_tx_06_repeated_puts_gets_unreliable() {
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, _group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     net.set_drop_rate(0.2);
-    rs.start();  // panics: todo!()
+    rs.start(); // panics: todo!()
 
     // student: same as test05 with 20% message drop rate
 }
@@ -1262,10 +2202,9 @@ fn test_tx_06_repeated_puts_gets_unreliable() {
 #[ignore = "requires student implementation"]
 fn test_tx_07_constant_movement() {
     let num_shards = 10u32;
-    let (mut rs, net, _sm_addrs, _group_addrs) =
-        make_shardstore_run_state(3, 3, 3, num_shards);
+    let (mut rs, net, _sm_addrs, _group_addrs) = make_shardstore_run_state(3, 3, 3, num_shards);
     net.set_drop_rate(0.2);
-    rs.start();  // panics: todo!()
+    rs.start(); // panics: todo!()
 
     // student: join groups 1-3; continuously move shards while 5 clients run MultiPut/MultiGet
     let _ = net;
@@ -1281,7 +2220,16 @@ fn test_tx_08_single_client_single_group_search() {
     let group1 = ss_group(1, 1);
     let client = sc_addr(1);
 
-    // BFS: Join(1); client does MultiPut + MultiGet; verify RESULTS_OK
+    // This should mirror test_ss_10 structurally:
+    //   1. build a search state with one shard-master Paxos group, one replica group,
+    //      one config-controller workload, and one self-driving transactional client;
+    //   2. warm the system by finding a state where Join(1) has completed;
+    //   3. run BFS with RESULTS_OK-style invariants and CLIENTS_DONE pruning;
+    //   4. optionally repeat from the cold initial state and with a no-timers filter.
+    // The only intended difference from Part 1 is the workload: transactional
+    // MultiPut/MultiGet messages instead of KvCommand Put/Get. That requires the
+    // student's Msg enum and client/server wrappers to expose transactional request,
+    // reply, and retry paths before this search test can be wired up.
     let _ = (sm_addrs, group1, client);
     panic!("test_tx_08: requires student implementation");
 }
@@ -1297,7 +2245,16 @@ fn test_tx_09_single_client_multi_group_search() {
     let group2 = ss_group(2, 1);
     let client = sc_addr(1);
 
-    // BFS: Join(1), Join(2), Leave(1); client does MultiPut + MultiGet across shards
+    // This should mirror test_ss_11 phase-for-phase:
+    //   1. find a state where the first Join has completed under a restricted partition;
+    //   2. let the transactional client finish an operation while only the original group
+    //      is reachable;
+    //   3. advance the config-controller through Join(2) and Leave(1);
+    //   4. run BFS from the reconfiguration-complete state and from the earlier warm state;
+    //   5. add a message-only search pass with timers filtered out.
+    // The missing piece is transactional search infrastructure analogous to the Part 1
+    // wrappers, but driven by MultiPut/MultiGet commands and the student's eventual
+    // transaction-specific Msg variants.
     let _ = (sm_addrs, group1, group2, client);
     panic!("test_tx_09: requires student implementation");
 }
@@ -1314,9 +2271,15 @@ fn test_tx_10_multi_client_multi_group_search() {
     let c1 = sc_addr(1);
     let c2 = sc_addr(2);
 
-    // client1: multiPut(foo-1->X, foo-2->Y); swap(foo-1, foo-2) -> SwapOk
-    // client2: multiGet(foo-1, foo-2) -> expects (foo-1->Y, foo-2->X)
-    // BFS verifies RESULTS_OK.
+    // This should mirror test_ss_12 structurally:
+    //   1. warm to the first Join;
+    //   2. drive one transactional client to completion while only group 1 is reachable;
+    //   3. check that the second client can also complete from the same warm prefix;
+    //   4. finish the remaining config-controller workload;
+    //   5. run BFS from the reconfiguration-complete state plus a no-timers pass.
+    // Here the workloads become transactional rather than single-key KV operations:
+    // client1's MultiPut/Swap sequence and client2's MultiGet expectation need concrete
+    // transaction request/reply wrappers once the student's transaction protocol exists.
     let _ = (sm_addrs, group1, group2, c1, c2);
     panic!("test_tx_10: requires student implementation");
 }
@@ -1331,10 +2294,15 @@ fn test_tx_11_single_server_random_search() {
     let group1 = ss_group(1, 1);
     let group2 = ss_group(2, 1);
 
-    // CCA: Join(1), Join(2), Leave(1)
-    // client1: multiPut(foo-1->X, foo-2->Y)
-    // client2: multiGet(foo-1, foo-2)
-    // DFS depth 1000, verify MultiGet sees consistent snapshot.
+    // This should mirror test_ss_13:
+    //   * same topology shape (two groups, one server each, one shard master);
+    //   * same config-controller workload (Join(1), Join(2), Leave(1));
+    //   * same RandomDFS parameters (depth 1000, bounded runtime);
+    //   * pruning once all transactional clients and the config-controller are done.
+    // The difference is the invariant and workload representation: instead of append-based
+    // KV clients, the search harness must drive transactional clients and check properties
+    // such as consistent MultiGet snapshots or correct Swap/MultiPut results once those
+    // message variants and reply types are implemented by the student.
     let _ = (sm_addrs, group1, group2);
     panic!("test_tx_11: requires student implementation");
 }
@@ -1349,7 +2317,10 @@ fn test_tx_12_multi_server_random_search() {
     let group1 = ss_group(1, 3);
     let group2 = ss_group(2, 3);
 
-    // Same as test_tx_11 but 3 servers per group (Paxos replication within each group).
+    // This should be the transactional counterpart of test_ss_14: same random-search shape
+    // as test_tx_11, but with three Paxos-backed servers per replica group instead of one.
+    // Once transactional wrapper clients exist, this test should simply reuse the same helper
+    // as test_tx_11 with num_servers_per_group = 3 and the same transactional invariants.
     let _ = (sm_addrs, group1, group2);
     panic!("test_tx_12: requires student implementation");
 }

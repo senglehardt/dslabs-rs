@@ -19,7 +19,7 @@ pub mod address;
 pub use address::Address;
 
 pub mod out;
-pub use out::{MessageEnvelope, Out, SerializedEnvelope, TimerEnvelope};
+pub use out::{LocalEnvelope, MessageEnvelope, Out, SerializedEnvelope, TimerEnvelope};
 
 // ---------------------------------------------------------------------------
 // Marker traits
@@ -179,4 +179,19 @@ pub trait Node: Clone + fmt::Debug + PartialEq + Eq + Hash {
     /// * `timer` — the timer that expired
     /// * `out` — handle for sending messages and setting timers
     fn on_timer(&mut self, timer: Self::Timer, out: &mut Out<Self>);
+
+    /// Called when a local (sub-node) message is delivered to this node.
+    ///
+    /// Override this in nodes that embed sub-nodes (e.g., `ShardStoreServer`
+    /// embedding a `PaxosServer`).  The `msg` is type-erased; use
+    /// `msg.downcast::<T>()` to recover the concrete message type.
+    ///
+    /// The default implementation does nothing (no sub-nodes).
+    fn handle_local(
+        &mut self,
+        _msg: Box<dyn std::any::Any + Send>,
+        _from: Address,
+        _out: &mut Out<Self>,
+    ) {
+    }
 }

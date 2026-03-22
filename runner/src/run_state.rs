@@ -57,7 +57,7 @@ impl<N: Node> NodeRunner<N> {
 
     /// Drain all outputs from `out` and route them through the network.
     fn drain_outputs(
-        &self,
+        &mut self,
         out: &mut Out<N>,
         net: &Network,
         addr: &Address,
@@ -95,9 +95,50 @@ impl<N: Node> NodeRunner<N> {
             }
         }
 
-        // Drain local messages (sub-node communication) — currently not routed
-        // in the live runner. Could be extended later.
-        let _ = out.drain_local();
+        // Drain local messages (sub-node communication) — deliver to the
+        // same node's handle_local in a loop until quiescence.
+        let mut pending_locals = out.drain_local();
+        let mut local_rounds = 0usize;
+        while !pending_locals.is_empty() {
+            local_rounds += 1;
+            assert!(
+                local_rounds <= 1000,
+                "local message dispatch exceeded 1000 rounds — infinite loop?"
+            );
+            let batch = std::mem::take(&mut pending_locals);
+            for local_env in batch {
+                let mut local_out = Out::<N>::new();
+                self.node
+                    .handle_local(local_env.msg, addr.clone(), &mut local_out);
+                // Route any network messages / timers produced by the local handler.
+                for envelope in local_out.drain_messages() {
+                    let msg_json = serde_json::to_string(&envelope.msg)
+                        .expect("failed to serialize outbound message");
+                    net.send(addr.clone(), envelope.to, msg_json);
+                }
+                for timer_env in local_out.drain_timers() {
+                    let timer_json =
+                        serde_json::to_string(&timer_env.timer).expect("failed to serialize timer");
+                    if let Some(heap) = timer_heap.as_deref_mut() {
+                        let delay_ms = if timer_env.max_ms > timer_env.min_ms {
+                            (timer_env.min_ms + timer_env.max_ms) / 2
+                        } else {
+                            timer_env.min_ms
+                        };
+                        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                        heap.push(Reverse((
+                            deadline,
+                            timer_json,
+                            timer_env.min_ms,
+                            timer_env.max_ms,
+                        )));
+                    } else {
+                        net.deliver_timer(addr, timer_json, timer_env.min_ms, timer_env.max_ms);
+                    }
+                }
+                pending_locals.extend(local_out.drain_local());
+            }
+        }
     }
 }
 

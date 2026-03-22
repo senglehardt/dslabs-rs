@@ -15,6 +15,7 @@
 //! All tests marked `#[ignore = "requires student implementation"]` will panic
 //! until the student fills in the `todo!()` stubs — that is expected.
 
+use framework::Application;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -49,7 +50,7 @@ fn make_run_state(n: usize) -> (RunState, Network, Vec<Address>) {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     (rs, net, servers)
@@ -114,7 +115,7 @@ fn make_search_state(n_servers: usize, n_clients: usize) -> SearchState {
         .map(|a| {
             (
                 a.clone(),
-                NodeBox::new(PaxosServer::new(a.clone(), servers.clone())),
+                NodeBox::new(PaxosServer::new_kv(a.clone(), servers.clone())),
             )
         })
         .collect();
@@ -532,7 +533,7 @@ fn test04_progress_in_majority() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -569,7 +570,7 @@ fn test05_no_progress_in_minority() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -611,7 +612,7 @@ fn test06_progress_after_heal() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -662,7 +663,7 @@ fn test07_server_switches_partitions() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -1097,7 +1098,7 @@ fn test16_tolerates_holes() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1170,7 +1171,7 @@ fn test17_constant_repartition() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1236,7 +1237,7 @@ fn test18_constant_repartition_unreliable() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1292,7 +1293,7 @@ fn test19_repartition_full_throughput() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1393,7 +1394,7 @@ fn test21_no_progress_in_minority_search() {
                 // only minority is in the search state (no messages to majority)
                 (
                     a.clone(),
-                    NodeBox::new(PaxosServer::new(a.clone(), all_servers.clone())),
+                    NodeBox::new(PaxosServer::new_kv(a.clone(), all_servers.clone())),
                 )
             })
             .collect();
@@ -1534,7 +1535,7 @@ fn test27_singleton_paxos() {
     let mut rs = RunState::with_network(net.clone());
     rs.add_node(
         servers[0].clone(),
-        PaxosServer::new(servers[0].clone(), servers.clone()),
+        PaxosServer::new_kv(servers[0].clone(), servers.clone()),
     );
     rs.start();
 
