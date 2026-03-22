@@ -15,11 +15,15 @@
 //! All tests marked `#[ignore = "requires student implementation"]` will panic
 //! until the student fills in the `todo!()` stubs — that is expected.
 
+use framework::Application;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, StatePredicate};
+use checker::{
+    assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, SearchStrategy,
+    StatePredicate,
+};
 use framework::{Address, Client, Node, Out};
 use lab3::{AMOCommand, Msg, PaxosClient, PaxosLogSlotStatus, PaxosServer, TimerMsg};
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
@@ -46,7 +50,7 @@ fn make_run_state(n: usize) -> (RunState, Network, Vec<Address>) {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     (rs, net, servers)
@@ -111,19 +115,32 @@ fn make_search_state(n_servers: usize, n_clients: usize) -> SearchState {
         .map(|a| {
             (
                 a.clone(),
-                NodeBox::new(PaxosServer::new(a.clone(), servers.clone())),
+                NodeBox::new(PaxosServer::new_kv(a.clone(), servers.clone())),
             )
         })
         .collect();
     let workload = vec![
-        (KvCommand::Put { key: "key1".into(), value: "val1".into() }, Some(KvResult::Ok)),
-        (KvCommand::Get { key: "key1".into() }, Some(KvResult::Value(Some("val1".into())))),
+        (
+            KvCommand::Put {
+                key: "key1".into(),
+                value: "val1".into(),
+            },
+            Some(KvResult::Ok),
+        ),
+        (
+            KvCommand::Get { key: "key1".into() },
+            Some(KvResult::Value(Some("val1".into()))),
+        ),
     ];
     for i in 1..=n_clients {
         let addr = client_addr(i);
         nodes.push((
             addr.clone(),
-            NodeBox::new(SearchPaxosClient::new(addr, servers.clone(), workload.clone())),
+            NodeBox::new(SearchPaxosClient::new(
+                addr,
+                servers.clone(),
+                workload.clone(),
+            )),
         ));
     }
     SearchState::new(nodes)
@@ -516,7 +533,7 @@ fn test04_progress_in_majority() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -553,7 +570,7 @@ fn test05_no_progress_in_minority() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -595,7 +612,7 @@ fn test06_progress_after_heal() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -646,7 +663,7 @@ fn test07_server_switches_partitions() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
 
@@ -1081,14 +1098,17 @@ fn test16_tolerates_holes() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
 
     // Spawn 5 concurrent client threads, each doing sequential appends on
     // distinct keys for the lifetime of the test.
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     let client_handles: Vec<_> = (1..=n_clients)
@@ -1151,7 +1171,7 @@ fn test17_constant_repartition() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1217,7 +1237,7 @@ fn test18_constant_repartition_unreliable() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1273,7 +1293,7 @@ fn test19_repartition_full_throughput() {
     for addr in &servers {
         rs.add_node(
             addr.clone(),
-            PaxosServer::new(addr.clone(), servers.clone()),
+            PaxosServer::new_kv(addr.clone(), servers.clone()),
         );
     }
     rs.start();
@@ -1336,8 +1356,9 @@ fn test20_basic_search() {
         initial: make_search_state(3, 1),
         invariants: vec![logs_consistent(), markers_valid(), results_ok()],
         max_depth: Some(12),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -1346,8 +1367,9 @@ fn test20_basic_search() {
         initial: make_search_state(3, 1),
         invariants: vec![clients_not_yet_done()],
         max_depth: Some(12),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_goal_found!(liveness);
 }
@@ -1372,7 +1394,7 @@ fn test21_no_progress_in_minority_search() {
                 // only minority is in the search state (no messages to majority)
                 (
                     a.clone(),
-                    NodeBox::new(PaxosServer::new(a.clone(), all_servers.clone())),
+                    NodeBox::new(PaxosServer::new_kv(a.clone(), all_servers.clone())),
                 )
             })
             .collect();
@@ -1387,8 +1409,9 @@ fn test21_no_progress_in_minority_search() {
         initial: SearchState::new(nodes),
         invariants: vec![none_decided()],
         max_depth: Some(14),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1404,8 +1427,9 @@ fn test22_two_clients_search() {
         initial: make_search_state(3, 2),
         invariants: vec![logs_consistent(), markers_valid(), results_ok()],
         max_depth: Some(14),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 
@@ -1414,8 +1438,9 @@ fn test22_two_clients_search() {
         initial: make_search_state(3, 2),
         invariants: vec![clients_not_yet_done()],
         max_depth: Some(14),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_goal_found!(liveness);
 }
@@ -1434,8 +1459,9 @@ fn test23_quorum_checking_search() {
         initial: make_search_state(5, 2),
         invariants: vec![logs_consistent()],
         max_depth: Some(10),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1451,8 +1477,9 @@ fn test24_logs_with_holes_search() {
         initial: make_search_state(3, 2),
         invariants: vec![logs_consistent(), markers_valid()],
         max_depth: Some(12),
-        use_dfs: false,
+        strategy: SearchStrategy::Bfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1468,8 +1495,9 @@ fn test25_three_server_random_search() {
         initial: make_search_state(3, 2),
         invariants: vec![logs_consistent(), results_ok()],
         max_depth: Some(1000),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1485,8 +1513,9 @@ fn test26_five_server_random_search() {
         initial: make_search_state(5, 2),
         invariants: vec![logs_consistent(), results_ok()],
         max_depth: Some(1000),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1506,7 +1535,7 @@ fn test27_singleton_paxos() {
     let mut rs = RunState::with_network(net.clone());
     rs.add_node(
         servers[0].clone(),
-        PaxosServer::new(servers[0].clone(), servers.clone()),
+        PaxosServer::new_kv(servers[0].clone(), servers.clone()),
     );
     rs.start();
 
@@ -1549,8 +1578,9 @@ fn test27_singleton_paxos() {
         initial: make_search_state(1, 2),
         invariants: vec![logs_consistent()],
         max_depth: Some(500),
-        use_dfs: true,
+        strategy: SearchStrategy::RandomDfs,
         prune: vec![],
+        max_time: None,
     });
     assert_no_violation!(result);
 }
@@ -1564,7 +1594,10 @@ fn test_kvstore_basic_ops() {
     use lab3::KVStore;
     let mut store = KVStore::new();
     assert_eq!(
-        store.execute(KvCommand::Put { key: "k".into(), value: "v".into() }),
+        store.execute(KvCommand::Put {
+            key: "k".into(),
+            value: "v".into()
+        }),
         KvResult::Ok
     );
     assert_eq!(
@@ -1572,7 +1605,10 @@ fn test_kvstore_basic_ops() {
         KvResult::Value(Some("v".into()))
     );
     assert_eq!(
-        store.execute(KvCommand::Append { key: "k".into(), value: "2".into() }),
+        store.execute(KvCommand::Append {
+            key: "k".into(),
+            value: "2".into()
+        }),
         KvResult::Ok
     );
     assert_eq!(
@@ -1580,7 +1616,9 @@ fn test_kvstore_basic_ops() {
         KvResult::Value(Some("v2".into()))
     );
     assert_eq!(
-        store.execute(KvCommand::Get { key: "missing".into() }),
+        store.execute(KvCommand::Get {
+            key: "missing".into()
+        }),
         KvResult::Value(None)
     );
 }
@@ -1593,7 +1631,10 @@ fn test_amo_deduplication() {
     let cmd = AMOCommand {
         client: client.clone(),
         seq_num: 1,
-        command: KvCommand::Put { key: "k".into(), value: "v".into() },
+        command: KvCommand::Put {
+            key: "k".into(),
+            value: "v".into(),
+        },
     };
     let result1 = amo.execute(cmd.clone());
     let result2 = amo.execute(cmd.clone());
@@ -1612,13 +1653,31 @@ fn test_ballot_ordering() {
     use lab3::Ballot;
     let a = Address::new("a");
     let b = Address::new("b");
-    let b1 = Ballot { num: 1, address: a.clone() };
-    let b2 = Ballot { num: 2, address: a.clone() };
+    let b1 = Ballot {
+        seq_num: 1,
+        address: a.clone(),
+    };
+    let b2 = Ballot {
+        seq_num: 2,
+        address: a.clone(),
+    };
     assert!(b1 < b2);
-    let b3 = Ballot { num: 1, address: a.clone() };
-    let b4 = Ballot { num: 1, address: b.clone() };
+    let b3 = Ballot {
+        seq_num: 1,
+        address: a.clone(),
+    };
+    let b4 = Ballot {
+        seq_num: 1,
+        address: b.clone(),
+    };
     assert!(b3 < b4); // "a" < "b"
-    assert_eq!(b1, Ballot { num: 1, address: a.clone() });
+    assert_eq!(
+        b1,
+        Ballot {
+            seq_num: 1,
+            address: a.clone()
+        }
+    );
 }
 
 #[test]

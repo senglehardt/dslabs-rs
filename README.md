@@ -135,7 +135,9 @@ let result = run_search(SearchConfig {
         }),
     ],
     max_depth: Some(20),
-    use_dfs: false,
+    strategy: SearchStrategy::Bfs,
+    prune: vec![],
+    max_time: None,
 });
 
 assert_no_violation!(result);

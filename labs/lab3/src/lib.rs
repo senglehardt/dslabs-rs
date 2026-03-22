@@ -1,12 +1,23 @@
 //! Lab 3: Paxos-based Replicated Key-Value Store.
 //!
 //! Students implement `PaxosServer` and `PaxosClient` by filling in the `todo!()` stubs.
+//!
+//! ## Generic Paxos Types
+//!
+//! The core Paxos types (`AMOCommand`, `AMOResult`, `AMOApplication`,
+//! `PaxosServer`, `PaxosClient`, and the message/enum types) are generic over
+//! the `Application` they replicate.  For Lab 3 the application is `KVStore`;
+//! Lab 4 reuses the same Paxos machinery with `ShardMaster`.
+//!
+//! Convenience type aliases (`AMOCommand`, `AMOResult`, `PaxosServer`, …)
+//! default to `KVStore` so existing Lab 3 code is unaffected.
 
 use std::collections::BTreeMap;
+use std::hash::Hash;
 
 use checker::{KvCommand, KvResult};
 use framework::{Address, Client, Message, Node, Out, Timer};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // PaxosLogSlotStatus — status of a log slot
@@ -37,9 +48,19 @@ impl KVStore {
             store: BTreeMap::new(),
         }
     }
+}
 
-    /// Execute a KV command and return the result.
-    pub fn execute(&mut self, cmd: KvCommand) -> KvResult {
+impl Default for KVStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl framework::Application for KVStore {
+    type Command = KvCommand;
+    type Result = KvResult;
+
+    fn execute(&mut self, cmd: KvCommand) -> KvResult {
         match cmd {
             KvCommand::Get { key } => {
                 let value = self.store.get(&key).cloned();
@@ -58,56 +79,93 @@ impl KVStore {
     }
 }
 
-impl Default for KVStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// ---------------------------------------------------------------------------
+// GenericAMOCommand / GenericAMOResult — at-most-once wrappers (generic)
+// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// AMOCommand / AMOResult — at-most-once wrappers
-// ---------------------------------------------------------------------------
+/// Bounds required on a command type for use with Paxos AMO wrappers.
+pub trait PaxosCommand: framework::Command + Serialize + DeserializeOwned {}
+impl<C: framework::Command + Serialize + DeserializeOwned> PaxosCommand for C {}
+
+/// Bounds required on a result type for use with Paxos AMO wrappers.
+pub trait PaxosResult: framework::Result + Serialize + DeserializeOwned + Hash {}
+impl<R: framework::Result + Serialize + DeserializeOwned + Hash> PaxosResult for R {}
 
 /// At-most-once command wrapper. Carries the client identity and a sequence
 /// number so the server can deduplicate retransmissions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AMOCommand {
+#[serde(bound(
+    serialize = "C: Serialize",
+    deserialize = "C: DeserializeOwned"
+))]
+pub struct GenericAMOCommand<C> {
     pub client: Address,
     pub seq_num: u64,
-    pub command: KvCommand,
+    pub command: C,
 }
-impl Message for AMOCommand {}
+impl<C: PaxosCommand> Message for GenericAMOCommand<C> {}
 
 /// At-most-once result wrapper.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AMOResult {
+#[serde(bound(
+    serialize = "R: Serialize",
+    deserialize = "R: DeserializeOwned"
+))]
+pub struct GenericAMOResult<R> {
     pub seq_num: u64,
-    pub result: KvResult,
+    pub result: R,
 }
 
+/// Convenience aliases for Lab 3 (KVStore).
+pub type AMOCommand = GenericAMOCommand<KvCommand>;
+pub type AMOResult = GenericAMOResult<KvResult>;
+
 // ---------------------------------------------------------------------------
-// AMOApplication — deduplication wrapper around KVStore
+// GenericAMOApplication — deduplication wrapper around any Application
 // ---------------------------------------------------------------------------
 
-/// Wraps a [`KVStore`] with at-most-once semantics by caching the last result
-/// per client. If a command with the same `seq_num` from the same client is
-/// received again, the cached result is returned without re-executing.
+/// Bounds required on an Application for use with Paxos.
+pub trait PaxosApp:
+    framework::Application<Command: PaxosCommand, Result: PaxosResult>
+    + Serialize
+    + DeserializeOwned
+{
+}
+impl<A> PaxosApp for A
+where
+    A: framework::Application + Serialize + DeserializeOwned,
+    A::Command: PaxosCommand,
+    A::Result: PaxosResult,
+{
+}
+
+/// Wraps an [`Application`](framework::Application) with at-most-once semantics
+/// by caching the last result per client. If a command with the same `seq_num`
+/// from the same client is received again, the cached result is returned
+/// without re-executing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AMOApplication {
-    pub app: KVStore,
-    pub last_results: BTreeMap<Address, AMOResult>,
+#[serde(bound(
+    serialize = "A: Serialize, A::Result: Serialize",
+    deserialize = "A: DeserializeOwned, A::Result: DeserializeOwned"
+))]
+pub struct GenericAMOApplication<A: framework::Application> {
+    pub app: A,
+    pub last_results: BTreeMap<Address, GenericAMOResult<A::Result>>,
 }
 
-impl AMOApplication {
-    pub fn new(app: KVStore) -> Self {
-        AMOApplication {
+impl<A: PaxosApp> GenericAMOApplication<A> {
+    pub fn new(app: A) -> Self {
+        GenericAMOApplication {
             app,
             last_results: BTreeMap::new(),
         }
     }
 
     /// Execute the command with at-most-once deduplication.
-    pub fn execute(&mut self, cmd: AMOCommand) -> AMOResult {
+    pub fn execute(
+        &mut self,
+        cmd: GenericAMOCommand<A::Command>,
+    ) -> GenericAMOResult<A::Result> {
         // If already executed (same seq_num for this client), return cached result.
         if let Some(cached) = self.last_results.get(&cmd.client)
             && cached.seq_num >= cmd.seq_num
@@ -117,7 +175,7 @@ impl AMOApplication {
 
         // Execute the underlying command.
         let result = self.app.execute(cmd.command.clone());
-        let amo_result = AMOResult {
+        let amo_result = GenericAMOResult {
             seq_num: cmd.seq_num,
             result,
         };
@@ -130,7 +188,7 @@ impl AMOApplication {
 
     /// Returns `true` if a command with this seq_num (or higher) has already
     /// been executed for the given client.
-    pub fn already_executed(&self, cmd: &AMOCommand) -> bool {
+    pub fn already_executed(&self, cmd: &GenericAMOCommand<A::Command>) -> bool {
         if let Some(cached) = self.last_results.get(&cmd.client) {
             cached.seq_num >= cmd.seq_num
         } else {
@@ -138,6 +196,9 @@ impl AMOApplication {
         }
     }
 }
+
+/// Convenience alias for Lab 3 (KVStore).
+pub type AMOApplication = GenericAMOApplication<KVStore>;
 
 // ---------------------------------------------------------------------------
 // Ballot — ordering type for Paxos leader election
@@ -147,7 +208,7 @@ impl AMOApplication {
 /// Ballots are compared first by `num`, then by `address` (lexicographic).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Ballot {
-    pub num: u64,
+    pub seq_num: u64,
     pub address: Address,
 }
 
@@ -165,22 +226,30 @@ pub const HEARTBEAT_MS: u64 = 25;
 pub const PAXOS_RETRY_MS: u64 = 50;
 
 // ---------------------------------------------------------------------------
-// Messages
+// Messages (generic over Command/Result types)
 // ---------------------------------------------------------------------------
 
 /// Client → server request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PaxosRequest {
-    pub command: AMOCommand,
+#[serde(bound(
+    serialize = "C: Serialize",
+    deserialize = "C: DeserializeOwned"
+))]
+pub struct PaxosRequest<C> {
+    pub command: GenericAMOCommand<C>,
 }
-impl Message for PaxosRequest {}
+impl<C: PaxosCommand> Message for PaxosRequest<C> {}
 
 /// Server → client reply.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PaxosReply {
-    pub result: AMOResult,
+#[serde(bound(
+    serialize = "R: Serialize",
+    deserialize = "R: DeserializeOwned"
+))]
+pub struct PaxosReply<R> {
+    pub result: GenericAMOResult<R>,
 }
-impl Message for PaxosReply {}
+impl<R: PaxosResult> Message for PaxosReply<R> {}
 
 // Phase 1: leader election
 
@@ -193,22 +262,30 @@ impl Message for Prepare {}
 
 /// Server → leader candidate: promise to not accept lower ballots.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Promise {
+#[serde(bound(
+    serialize = "C: Serialize",
+    deserialize = "C: DeserializeOwned"
+))]
+pub struct Promise<C> {
     pub ballot: Ballot,
-    pub accepted: BTreeMap<u64, (Ballot, AMOCommand)>,
+    pub accepted: BTreeMap<u64, (Ballot, GenericAMOCommand<C>)>,
 }
-impl Message for Promise {}
+impl<C: PaxosCommand> Message for Promise<C> {}
 
 // Phase 2: consensus
 
 /// Leader → all servers: propose a command for a slot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Accept {
+#[serde(bound(
+    serialize = "C: Serialize",
+    deserialize = "C: DeserializeOwned"
+))]
+pub struct Accept<C> {
     pub ballot: Ballot,
     pub slot: u64,
-    pub command: AMOCommand,
+    pub command: GenericAMOCommand<C>,
 }
-impl Message for Accept {}
+impl<C: PaxosCommand> Message for Accept<C> {}
 
 /// Server → leader: accepted the proposal.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -220,22 +297,30 @@ impl Message for Accepted {}
 
 /// Leader → all servers: slot is decided.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Decide {
+#[serde(bound(
+    serialize = "C: Serialize",
+    deserialize = "C: DeserializeOwned"
+))]
+pub struct Decide<C> {
     pub slot: u64,
-    pub command: AMOCommand,
+    pub command: GenericAMOCommand<C>,
 }
-impl Message for Decide {}
+impl<C: PaxosCommand> Message for Decide<C> {}
 
 // Leader stability
 
 /// Leader → all servers: heartbeat with log state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Heartbeat {
+#[serde(bound(
+    serialize = "C: Serialize",
+    deserialize = "C: DeserializeOwned"
+))]
+pub struct Heartbeat<C> {
     pub ballot: Ballot,
     pub executed_through: u64,
-    pub log: BTreeMap<u64, AMOCommand>,
+    pub log: BTreeMap<u64, GenericAMOCommand<C>>,
 }
-impl Message for Heartbeat {}
+impl<C: PaxosCommand> Message for Heartbeat<C> {}
 
 /// Server → leader: heartbeat acknowledgement.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -245,20 +330,27 @@ pub struct HeartbeatReply {
 }
 impl Message for HeartbeatReply {}
 
-/// Unified message enum for Paxos.
+/// Unified message enum for Paxos (generic over Command/Result types).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Msg {
-    PaxosRequest(PaxosRequest),
-    PaxosReply(PaxosReply),
+#[serde(bound(
+    serialize = "C: Serialize, R: Serialize",
+    deserialize = "C: DeserializeOwned, R: DeserializeOwned"
+))]
+pub enum GenericMsg<C, R> {
+    PaxosRequest(PaxosRequest<C>),
+    PaxosReply(PaxosReply<R>),
     Prepare(Prepare),
-    Promise(Promise),
-    Accept(Accept),
+    Promise(Promise<C>),
+    Accept(Accept<C>),
     Accepted(Accepted),
-    Decide(Decide),
-    Heartbeat(Heartbeat),
+    Decide(Decide<C>),
+    Heartbeat(Heartbeat<C>),
     HeartbeatReply(HeartbeatReply),
 }
-impl Message for Msg {}
+impl<C: PaxosCommand, R: PaxosResult> Message for GenericMsg<C, R> {}
+
+/// Convenience alias for Lab 3 (KVStore).
+pub type Msg = GenericMsg<KvCommand, KvResult>;
 
 // ---------------------------------------------------------------------------
 // Timers
@@ -286,34 +378,29 @@ pub enum TimerMsg {
 impl Timer for TimerMsg {}
 
 // ---------------------------------------------------------------------------
-// PaxosServer — student stub
+// GenericPaxosServer — student stub (generic over Application)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PaxosServer {
+pub struct GenericPaxosServer<A: PaxosApp> {
     pub address: Address,
     pub servers: Vec<Address>,
-    pub app: AMOApplication,
+    pub app: GenericAMOApplication<A>,
     // TODO: students add fields here for Paxos state (ballot, log, etc.)
 }
 
-impl PaxosServer {
-    pub fn new(address: Address, servers: Vec<Address>) -> Self {
-        PaxosServer {
+impl<A: PaxosApp> GenericPaxosServer<A> {
+    pub fn new(address: Address, servers: Vec<Address>, app: A) -> Self {
+        GenericPaxosServer {
             address,
             servers,
-            app: AMOApplication::new(KVStore::new()),
+            app: GenericAMOApplication::new(app),
         }
     }
 
     /// Status of a log slot. Returns Empty if unknown.
     pub fn status(&self, _log_slot_num: u64) -> PaxosLogSlotStatus {
         PaxosLogSlotStatus::Empty
-    }
-
-    /// Command in a log slot (unwraps AMOCommand to KvCommand). Returns None if unknown.
-    pub fn command(&self, _log_slot_num: u64) -> Option<KvCommand> {
-        None
     }
 
     /// First slot NOT yet garbage-collected. Default: 1.
@@ -327,15 +414,20 @@ impl PaxosServer {
     }
 }
 
-impl Node for PaxosServer {
-    type Msg = Msg;
+impl<A: PaxosApp> Node for GenericPaxosServer<A> {
+    type Msg = GenericMsg<A::Command, A::Result>;
     type Timer = TimerMsg;
 
     fn init(&mut self, _out: &mut Out<Self>) {
         todo!()
     }
 
-    fn handle(&mut self, _msg: Msg, _from: Address, _out: &mut Out<Self>) {
+    fn handle(
+        &mut self,
+        _msg: GenericMsg<A::Command, A::Result>,
+        _from: Address,
+        _out: &mut Out<Self>,
+    ) {
         todo!()
     }
 
@@ -344,22 +436,37 @@ impl Node for PaxosServer {
     }
 }
 
+/// Convenience alias for Lab 3 (KVStore).
+pub type PaxosServer = GenericPaxosServer<KVStore>;
+
+impl GenericPaxosServer<KVStore> {
+    /// Construct a KVStore-backed PaxosServer (Lab 3 two-argument signature).
+    pub fn new_kv(address: Address, servers: Vec<Address>) -> Self {
+        GenericPaxosServer::new(address, servers, KVStore::new())
+    }
+
+    /// Command in a log slot (unwraps AMOCommand to KvCommand). Returns None if unknown.
+    pub fn command(&self, _log_slot_num: u64) -> Option<KvCommand> {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
-// PaxosClient — student stub
+// GenericPaxosClient — student stub (generic over Command/Result)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PaxosClient {
+pub struct GenericPaxosClient<C: PaxosCommand, R: PaxosResult> {
     pub address: Address,
     pub servers: Vec<Address>,
-    pub pending: Option<AMOCommand>,
+    pub pending: Option<GenericAMOCommand<C>>,
     pub seq_num: u64,
-    pub result: Option<KvResult>,
+    pub result: Option<R>,
 }
 
-impl PaxosClient {
+impl<C: PaxosCommand, R: PaxosResult> GenericPaxosClient<C, R> {
     pub fn new(address: Address, servers: Vec<Address>) -> Self {
-        PaxosClient {
+        GenericPaxosClient {
             address,
             servers,
             pending: None,
@@ -369,15 +476,15 @@ impl PaxosClient {
     }
 }
 
-impl Node for PaxosClient {
-    type Msg = Msg;
+impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
+    type Msg = GenericMsg<C, R>;
     type Timer = TimerMsg;
 
     fn init(&mut self, _out: &mut Out<Self>) {
         // No-op — client waits for send_command.
     }
 
-    fn handle(&mut self, _msg: Msg, _from: Address, _out: &mut Out<Self>) {
+    fn handle(&mut self, _msg: GenericMsg<C, R>, _from: Address, _out: &mut Out<Self>) {
         todo!()
     }
 
@@ -385,6 +492,9 @@ impl Node for PaxosClient {
         todo!()
     }
 }
+
+/// Convenience alias for Lab 3 (KVStore).
+pub type PaxosClient = GenericPaxosClient<KvCommand, KvResult>;
 
 impl Client for PaxosClient {
     type Command = KvCommand;
@@ -402,4 +512,3 @@ impl Client for PaxosClient {
         self.result.clone()
     }
 }
-

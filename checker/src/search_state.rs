@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
-use framework::{Address, Node, Out, SerializedEnvelope};
 use crate::timer_queue::{TimerEntry, TimerQueue};
+use framework::{Address, Node, Out, SerializedEnvelope};
 
 // ---------------------------------------------------------------------------
 // SerializedTimerEntry — re-exported from timer_queue
@@ -40,10 +40,44 @@ impl Ord for SearchEnvelope {
 // AnyOut
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
+/// Type-erased local message captured during a handler invocation.
+///
+/// Unlike `SerializedEnvelope`, local messages are NOT serialized — they remain
+/// as `Box<dyn Any>` because they cross type boundaries (parent and child nodes
+/// may have different `Msg` types). These are ephemeral: they are drained and
+/// delivered to quiescence within the same state transition, never stored in the
+/// `SearchState`.
+pub struct AnyLocalMsg {
+    pub from: Address,
+    pub to: Address,
+    pub msg: Box<dyn Any + Send>,
+}
+
+#[derive(Default)]
 pub struct AnyOut {
     pub messages: Vec<SerializedEnvelope>,
     pub timers: Vec<TimerEntry>,
+    pub local_messages: Vec<AnyLocalMsg>,
+}
+
+impl Clone for AnyOut {
+    fn clone(&self) -> Self {
+        AnyOut {
+            messages: self.messages.clone(),
+            timers: self.timers.clone(),
+            local_messages: Vec::new(),
+        }
+    }
+}
+
+impl Debug for AnyOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyOut")
+            .field("messages", &self.messages)
+            .field("timers", &self.timers)
+            .field("local_messages_count", &self.local_messages.len())
+            .finish()
+    }
 }
 
 impl AnyOut {
@@ -69,7 +103,14 @@ impl AnyOut {
                 timer_json,
             });
         }
-        // local messages ignored for now
+
+        for local_env in typed_out.drain_local() {
+            self.local_messages.push(AnyLocalMsg {
+                from: self_addr.clone(),
+                to: local_env.to,
+                msg: local_env.msg,
+            });
+        }
     }
 }
 
@@ -85,6 +126,13 @@ pub(crate) trait NodeClone: Debug + Send + 'static {
     fn handle_msg(&mut self, msg_json: &str, from: Address, self_addr: &Address, out: &mut AnyOut);
     fn on_timer(&mut self, timer_json: &str, self_addr: &Address, out: &mut AnyOut);
     fn init(&mut self, self_addr: &Address, out: &mut AnyOut);
+    fn handle_local_msg(
+        &mut self,
+        msg: Box<dyn Any + Send>,
+        from: Address,
+        self_addr: &Address,
+        out: &mut AnyOut,
+    );
 }
 
 impl<N> NodeClone for N
@@ -96,10 +144,7 @@ where
     }
 
     fn eq_box(&self, other: &dyn NodeClone) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<N>()
-            == Some(self)
+        other.as_any().downcast_ref::<N>() == Some(self)
     }
 
     fn hash_box(&self, hasher: &mut dyn Hasher) {
@@ -136,6 +181,18 @@ where
     fn init(&mut self, self_addr: &Address, out: &mut AnyOut) {
         let mut typed_out = Out::<N>::new();
         self.init(&mut typed_out);
+        out.absorb_typed::<N>(typed_out, self_addr.clone());
+    }
+
+    fn handle_local_msg(
+        &mut self,
+        msg: Box<dyn Any + Send>,
+        from: Address,
+        self_addr: &Address,
+        out: &mut AnyOut,
+    ) {
+        let mut typed_out = Out::<N>::new();
+        self.handle_local(msg, from, &mut typed_out);
         out.absorb_typed::<N>(typed_out, self_addr.clone());
     }
 }
@@ -215,12 +272,67 @@ impl SearchState {
             }
 
             nodes_map.insert(addr, node);
+
+            // Drain locals produced by init() within the same transition.
+            Self::drain_locals_to_quiescence(
+                &mut nodes_map,
+                &mut network,
+                &mut timers,
+                out.local_messages,
+            );
         }
 
         SearchState {
             nodes: nodes_map,
             network,
             timers,
+        }
+    }
+
+    /// Eagerly deliver all local (sub-node) messages to quiescence.
+    ///
+    /// Local messages are immediate and reliable — they are NOT placed in the
+    /// network or BFS frontier. Each local message is routed to the root node
+    /// (via `addr.root()`) and delivered via `handle_local_msg`. Any new local
+    /// messages produced are delivered in turn, looping until no more remain.
+    pub(crate) fn drain_locals_to_quiescence(
+        nodes: &mut BTreeMap<Address, NodeBox>,
+        network: &mut BTreeSet<SearchEnvelope>,
+        timers: &mut BTreeMap<Address, TimerQueue>,
+        mut pending_locals: Vec<AnyLocalMsg>,
+    ) {
+        const MAX_LOCAL_ROUNDS: usize = 1000;
+        let mut rounds = 0;
+
+        while !pending_locals.is_empty() {
+            rounds += 1;
+            assert!(
+                rounds <= MAX_LOCAL_ROUNDS,
+                "local message dispatch exceeded {} rounds — infinite loop?",
+                MAX_LOCAL_ROUNDS
+            );
+
+            let batch = std::mem::take(&mut pending_locals);
+            for local in batch {
+                let root_addr = local.to.root();
+                if let Some(target) = nodes.get_mut(&root_addr) {
+                    let mut out = AnyOut::new();
+                    target
+                        .0
+                        .handle_local_msg(local.msg, local.from, &root_addr, &mut out);
+
+                    for msg in out.messages {
+                        network.insert(SearchEnvelope(msg));
+                    }
+                    if !out.timers.is_empty() {
+                        let node_timers = timers.entry(root_addr.clone()).or_default();
+                        for timer in out.timers {
+                            node_timers.add(timer.timer_json, timer.min_ms, timer.max_ms);
+                        }
+                    }
+                    pending_locals.extend(out.local_messages);
+                }
+            }
         }
     }
 
@@ -249,14 +361,19 @@ impl SearchState {
                 // Important: DO NOT remove the delivered message (at-least-once semantics)
 
                 if !out.timers.is_empty() {
-                    let node_timers = next_state
-                        .timers
-                        .entry(env.to.clone())
-                        .or_default();
+                    let node_timers = next_state.timers.entry(env.to.clone()).or_default();
                     for timer in out.timers {
                         node_timers.add(timer.timer_json, timer.min_ms, timer.max_ms);
                     }
                 }
+
+                // Drain local (sub-node) messages to quiescence within this transition.
+                Self::drain_locals_to_quiescence(
+                    &mut next_state.nodes,
+                    &mut next_state.network,
+                    &mut next_state.timers,
+                    out.local_messages,
+                );
 
                 succs.push(next_state);
             }
@@ -288,14 +405,19 @@ impl SearchState {
                         next_state.network.insert(SearchEnvelope(msg));
                     }
                     if !out.timers.is_empty() {
-                        let node_timers = next_state
-                            .timers
-                            .entry(addr.clone())
-                            .or_default();
+                        let node_timers = next_state.timers.entry(addr.clone()).or_default();
                         for timer in out.timers {
                             node_timers.add(timer.timer_json, timer.min_ms, timer.max_ms);
                         }
                     }
+
+                    // Drain local (sub-node) messages to quiescence within this transition.
+                    Self::drain_locals_to_quiescence(
+                        &mut next_state.nodes,
+                        &mut next_state.network,
+                        &mut next_state.timers,
+                        out.local_messages,
+                    );
 
                     succs.push(next_state);
                 }

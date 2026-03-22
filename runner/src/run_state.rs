@@ -16,7 +16,6 @@ use serde_json;
 
 use crate::network::{Delivery, Network};
 
-
 // Type alias for the timer heap to avoid complex type annotations
 type TimerHeap = BinaryHeap<Reverse<(Instant, String, u64, u64)>>;
 // ---------------------------------------------------------------------------
@@ -29,10 +28,16 @@ type TimerHeap = BinaryHeap<Reverse<(Instant, String, u64, u64)>>;
 /// heterogeneous nodes in a single collection.
 pub trait AnyNode: Send {
     /// Initialize the node, returning any outbound deliveries to route.
-    fn init_node(&mut self, net: &Network, addr: &Address);
+    fn init_node(&mut self, net: &Network, addr: &Address, timer_heap: &mut TimerHeap);
 
     /// Process a single delivery (message or timer).
-    fn run_one(&mut self, delivery: Delivery, net: &Network, addr: &Address);
+    fn run_one(
+        &mut self,
+        delivery: Delivery,
+        net: &Network,
+        addr: &Address,
+        timer_heap: &mut TimerHeap,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -52,7 +57,7 @@ impl<N: Node> NodeRunner<N> {
 
     /// Drain all outputs from `out` and route them through the network.
     fn drain_outputs(
-        &self,
+        &mut self,
         out: &mut Out<N>,
         net: &Network,
         addr: &Address,
@@ -90,20 +95,67 @@ impl<N: Node> NodeRunner<N> {
             }
         }
 
-        // Drain local messages (sub-node communication) — currently not routed
-        // in the live runner. Could be extended later.
-        let _ = out.drain_local();
+        // Drain local messages (sub-node communication) — deliver to the
+        // same node's handle_local in a loop until quiescence.
+        let mut pending_locals = out.drain_local();
+        let mut local_rounds = 0usize;
+        while !pending_locals.is_empty() {
+            local_rounds += 1;
+            assert!(
+                local_rounds <= 1000,
+                "local message dispatch exceeded 1000 rounds — infinite loop?"
+            );
+            let batch = std::mem::take(&mut pending_locals);
+            for local_env in batch {
+                let mut local_out = Out::<N>::new();
+                self.node
+                    .handle_local(local_env.msg, addr.clone(), &mut local_out);
+                // Route any network messages / timers produced by the local handler.
+                for envelope in local_out.drain_messages() {
+                    let msg_json = serde_json::to_string(&envelope.msg)
+                        .expect("failed to serialize outbound message");
+                    net.send(addr.clone(), envelope.to, msg_json);
+                }
+                for timer_env in local_out.drain_timers() {
+                    let timer_json =
+                        serde_json::to_string(&timer_env.timer).expect("failed to serialize timer");
+                    if let Some(heap) = timer_heap.as_deref_mut() {
+                        let delay_ms = if timer_env.max_ms > timer_env.min_ms {
+                            (timer_env.min_ms + timer_env.max_ms) / 2
+                        } else {
+                            timer_env.min_ms
+                        };
+                        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                        heap.push(Reverse((
+                            deadline,
+                            timer_json,
+                            timer_env.min_ms,
+                            timer_env.max_ms,
+                        )));
+                    } else {
+                        net.deliver_timer(addr, timer_json, timer_env.min_ms, timer_env.max_ms);
+                    }
+                }
+                pending_locals.extend(local_out.drain_local());
+            }
+        }
     }
 }
 
 impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
-    fn init_node(&mut self, net: &Network, addr: &Address) {
+    fn init_node(&mut self, net: &Network, addr: &Address, timer_heap: &mut TimerHeap) {
         let mut out = Out::<N>::new();
         self.node.init(&mut out);
-        self.drain_outputs(&mut out, net, addr, None);
+        self.drain_outputs(&mut out, net, addr, Some(timer_heap));
     }
 
-    fn run_one(&mut self, delivery: Delivery, net: &Network, addr: &Address) {
+    fn run_one(
+        &mut self,
+        delivery: Delivery,
+        net: &Network,
+        addr: &Address,
+        timer_heap: &mut TimerHeap,
+    ) {
         let mut out = Out::<N>::new();
         match delivery {
             Delivery::Message { from, msg_json, .. } => {
@@ -117,12 +169,7 @@ impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
                 self.node.on_timer(timer, &mut out);
             }
         }
-        // Note: timer_heap is managed in the thread loop, not here.
-        // We drain outputs without a heap reference — the thread loop
-        // will call drain_outputs_with_heap separately.
-        // Actually, let's just drain here without heap; timers from handlers
-        // get delivered directly to the network for re-delivery.
-        self.drain_outputs(&mut out, net, addr, None);
+        self.drain_outputs(&mut out, net, addr, Some(timer_heap));
     }
 }
 
@@ -256,6 +303,53 @@ impl RunState {
     pub fn is_running(&self) -> bool {
         self.running
     }
+
+    /// Remove a running node: deregister its inbox from the network and join its
+    /// thread. The node's thread will exit once its inbox is disconnected.
+    ///
+    /// This is the Rust equivalent of Java's `runState.removeNode(addr)` used in
+    /// crash-restart tests.
+    ///
+    /// # Panics
+    /// Panics if not currently running.
+    pub fn remove_node(&mut self, addr: &Address) {
+        assert!(self.running, "Cannot remove nodes when not running");
+        self.network.deregister(addr);
+        let idx = self.threads.iter().position(|t| &t.addr == addr);
+        if let Some(i) = idx {
+            let t = self.threads.remove(i);
+            if let Err(e) = t.handle.join() {
+                log::error!("Node thread {:?} panicked during remove: {:?}", addr, e);
+            }
+        }
+    }
+
+    /// Add a new node and immediately start it in its own thread while the
+    /// system is already running. The node gets a fresh inbox and is initialized
+    /// before entering the event loop.
+    ///
+    /// This is the Rust equivalent of Java's `runState.addServer(server(n))` used
+    /// in crash-restart tests to bring up a fresh replacement server.
+    ///
+    /// # Panics
+    /// Panics if not currently running, or if `addr` is already registered.
+    pub fn add_node_running<N: Node + Send + 'static>(&mut self, addr: Address, node: N) {
+        assert!(
+            self.running,
+            "Use add_node() before start() when not running"
+        );
+        let mut boxed: Box<dyn AnyNode> = Box::new(NodeRunner::new(node));
+        let net = self.network.clone();
+        let rx = net.register(addr.clone());
+        let thread_addr = addr.clone();
+        let handle = thread::Builder::new()
+            .name(format!("node-{}", addr))
+            .spawn(move || {
+                node_thread_loop(boxed.as_mut(), &net, &thread_addr, rx);
+            })
+            .expect("failed to spawn node thread");
+        self.threads.push(RunningThread { addr, handle });
+    }
 }
 
 impl Default for RunState {
@@ -284,19 +378,48 @@ fn node_thread_loop(
     addr: &Address,
     rx: mpsc::Receiver<Delivery>,
 ) {
+    let mut timer_heap = TimerHeap::new();
+
     // Initialize the node
-    node.init_node(net, addr);
+    node.init_node(net, addr, &mut timer_heap);
 
     // Main event loop
     loop {
+        while let Some(Reverse((deadline, _, _, _))) = timer_heap.peek() {
+            if *deadline > Instant::now() {
+                break;
+            }
+
+            let Reverse((_, timer_json, min_ms, max_ms)) = timer_heap.pop().unwrap();
+            node.run_one(
+                Delivery::Timer {
+                    timer_json,
+                    min_ms,
+                    max_ms,
+                },
+                net,
+                addr,
+                &mut timer_heap,
+            );
+        }
+
+        let recv_timeout = timer_heap
+            .peek()
+            .map(|Reverse((deadline, _, _, _))| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10))
+            })
+            .unwrap_or(Duration::from_millis(10));
+
         // Block on receiving the next delivery.
         // When the network is cleared (stop), this returns Err and the thread exits.
-        match rx.recv_timeout(Duration::from_millis(10)) {
+        match rx.recv_timeout(recv_timeout) {
             Ok(delivery) => {
-                node.run_one(delivery, net, addr);
+                node.run_one(delivery, net, addr, &mut timer_heap);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // No message — continue loop (allows timer checking in future)
+                // No message — continue loop so due timers can be processed.
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {

@@ -20,4 +20,5 @@ serde_json = "1"
 dashmap = "6"
 crossbeam = "0.8"
 log = "0.4"
+rand = "0.8"
 lab3 = { path = "labs/lab3" }

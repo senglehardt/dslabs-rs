@@ -27,6 +27,8 @@ pub struct PaxosServer {
 }
 ```
 
+> **Implementation note**: `PaxosServer` is a type alias for `GenericPaxosServer<KVStore>`. The types are generic (`GenericPaxosServer<A>`, `GenericPaxosClient<C, R>`, `GenericMsg<C, R>`, etc.) so Lab 4 can reuse them with `ShardMaster`. For Lab 3, you only work with the `KVStore` aliases. Construct with `PaxosServer::new_kv(address, servers)` (two-argument form).
+
 All three `Node` methods are `todo!()`:
 
 **`init`**: Set `HeartbeatCheckTimer` (for followers) and any other initial timers.
@@ -54,6 +56,7 @@ All three `Node` methods are `todo!()`:
 pub fn status(&self, log_slot_num: u64) -> PaxosLogSlotStatus
 
 // The KvCommand in a slot (unwrapped from AMOCommand). None if unknown.
+// Note: this method is only available on PaxosServer (KVStore alias), not generic.
 pub fn command(&self, log_slot_num: u64) -> Option<KvCommand>
 
 // First slot NOT yet garbage-collected (default: 1).
@@ -88,10 +91,10 @@ All handler methods are `todo!()`:
 ## Key Types
 
 ```rust
-// Ballot: compared by (num, address). Higher num wins; ties broken by address.
+// Ballot: compared by (seq_num, address). Higher seq_num wins; ties broken by address.
 #[derive(PartialOrd, Ord)]
 pub struct Ballot {
-    pub num: u64,
+    pub seq_num: u64,
     pub address: Address,
 }
 
@@ -183,7 +186,7 @@ Tests include:
 ## Hints
 
 - Start with a **single-server** implementation that always elects itself leader immediately in `init`. Make the basic tests pass before adding multi-server leader election.
-- The `Ballot` type already derives `Ord` correctly (compare by `num` first, then `address`). Use `>` and `>=` directly.
+- The `Ballot` type already derives `Ord` correctly (compare by `seq_num` first, then `address`). Use `>` and `>=` directly.
 - A quorum is `self.servers.len() / 2 + 1`. Store this in a helper or constant.
 - In Phase 1, after collecting a quorum of `Promise` replies, you must **reconstruct** the log: for each slot reported in any `Promise`, pick the value with the highest-ballot `accepted` entry. Do not skip slots — gaps are fine (they stay `Empty` until a `Decide` fills them).
 - When executing decided commands, only execute slots in order: `executed_through + 1`, then `executed_through + 2`, etc. Stop at the first `Empty` or `Accepted` slot.

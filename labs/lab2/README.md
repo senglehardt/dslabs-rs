@@ -54,15 +54,16 @@ pub struct PBServer {
 **`init`**: Sets `PingTimer`. (`PingTimer` is already wired for you.)
 
 **`handle`**:
-- `Msg::ViewReply(vr)`: Update `self.current_view`. If this server just became primary with a new backup, initiate a state transfer: send `Msg::StateTransfer(StateTransfer { view_num, app: self.app.clone() })` to the backup and wait for `StateTransferAck` before serving requests.
+- `Msg::ViewReply(vr)`: Update `self.current_view`. If this server just became primary with a new backup, initiate a state transfer: send `Msg::SyncRequest(SyncRequest { view_num, app: self.app.clone() })` to the backup and wait for `SyncReply` before serving requests.
 - `Msg::Request(req)`: If this server is the primary in the current view:
-  - If there is a backup and state transfer is complete, forward the command to the backup: `Msg::ForwardRequest(ForwardRequest { from_client: from, command: req.command })`.
+  - If the client's `req.view` does not match the server's current view, reply with `Msg::Reply(Reply { result: ReplyResult::InvalidView(self.current_view), view: self.current_view })` so the client can update its view.
+  - If there is a backup and state transfer is complete, forward the command to the backup: `Msg::BackupRequest(BackupRequest { from_client: from, command: req.command, view_num: self.current_view.view_num })`.
   - If there is no backup, execute immediately and reply to the client.
   - If state transfer is pending, drop the request (client will retry).
-- `Msg::ForwardRequest(fr)`: If this server is the backup, execute `self.app.execute(fr.command)` and send back `Msg::ForwardReply(ForwardReply { from_client: fr.from_client, result })`.
-- `Msg::ForwardReply(fr)`: If this server is the primary and the result is for a pending forward, reply to the original client: `Msg::Reply(Reply { result: fr.result })`.
-- `Msg::StateTransfer(st)`: If this server is the backup and `st.view_num` matches the current view, install the transferred app state and reply with `Msg::StateTransferAck(StateTransferAck { view_num: st.view_num })`.
-- `Msg::StateTransferAck(sta)`: Primary marks state transfer as complete for this view.
+- `Msg::BackupRequest(fr)`: If this server is the backup and `fr.view_num` matches the current view, execute `self.app.execute(fr.command)` and send back `Msg::BackupReply(BackupReply { command: fr.command, view: self.current_view })`.
+- `Msg::BackupReply(fr)`: If this server is the primary and the backup's view matches, execute the command locally and reply to the original client: `Msg::Reply(Reply { result: ReplyResult::Amo(result), view: self.current_view })`.
+- `Msg::SyncRequest(st)`: If this server is the backup and `st.view_num` matches the current view, install the transferred app state and reply with `Msg::SyncReply(SyncReply { view_num: st.view_num })`.
+- `Msg::SyncReply(sr)`: Primary marks state transfer as complete for this view.
 
 **`on_timer`** (`PingTimer`): Re-set timer. Send `Msg::Ping(Ping { view_num: self.current_view.view_num })` to the ViewServer. Then send `Msg::GetView(GetView {})` to keep the view fresh.
 
@@ -81,10 +82,12 @@ pub struct PBClient {
 
 **`init`**: Send `Msg::GetView(GetView {})` to the ViewServer to get an initial view.
 
-**`send_command`**: Increment `seq_num`. Build `AMOCommand { client: self.address, seq_num, command }`. Store as `self.pending`. If the current view has a primary, send `Msg::Request(Request { command })` to the primary. Set `ClientTimer { seq_num }` with `CLIENT_RETRY_MS`.
+**`send_command`**: Increment `seq_num`. Build `AMOCommand { client: self.address, seq_num, command }`. Store as `self.pending`. If the current view has a primary, send `Msg::Request(Request { command, view: self.current_view })` to the primary. Set `ClientTimer { seq_num }` with `CLIENT_RETRY_MS`.
 
 **`handle`**:
-- `Msg::Reply(reply)`: If `reply.result.seq_num == self.seq_num`, store the result.
+- `Msg::Reply(reply)`: Match on `reply.result`:
+  - `ReplyResult::Amo(amo_result)`: If `amo_result.seq_num == self.seq_num`, store the result. Also update `self.current_view` from `reply.view`.
+  - `ReplyResult::InvalidView(view)`: Update `self.current_view` with the server's view and retry the pending request with the new primary.
 - `Msg::ViewReply(vr)`: Update `self.current_view`. If there's a pending command and a primary, resend the request to the new primary.
 
 **`on_timer`** (`ClientTimer { seq_num }`): If `seq_num == self.seq_num` and no result yet, re-send the request (or `GetView` if no primary is known) and reset the timer.
@@ -109,17 +112,25 @@ pub const CLIENT_RETRY_MS: u64 = 100;
 pub struct Ping           { pub view_num: u64 }
 pub struct GetView        {}
 pub struct ViewReply      { pub view: View }
-pub struct Request        { pub command: AMOCommand }
-pub struct Reply          { pub result: AMOResult }
-pub struct ForwardRequest { pub from_client: Address, pub command: AMOCommand }
-pub struct ForwardReply   { pub from_client: Address, pub result: AMOResult }
-pub struct StateTransfer  { pub view_num: u64, pub app: AMOApplication }
-pub struct StateTransferAck { pub view_num: u64 }
+pub struct Request        { pub command: AMOCommand, pub view: View }
+
+pub enum ReplyResult { Amo(AMOResult), InvalidView(View) }
+pub struct Reply          { pub result: ReplyResult, pub view: View }
+
+pub struct BackupRequest  { pub from_client: Address, pub command: AMOCommand, pub view_num: u64 }
+pub struct BackupReply    { pub command: AMOCommand, pub view: View }
+pub struct SyncRequest    { pub view_num: u64, pub app: AMOApplication }
+pub struct SyncReply      { pub view_num: u64 }
 
 // Timers
 pub struct PingCheckTimer {}   // ViewServer only
 pub struct PingTimer {}        // PBServer only
 pub struct ClientTimer { pub seq_num: u64 }
+pub struct SyncTimer { pub sync_request: SyncRequest }             // retry state transfer
+pub struct BackupRequestTimer { pub backup_request: BackupRequest } // retry forwarded requests
+
+pub const BACKUP_REQUEST_MILLIS: u64 = 25;  // BackupRequest retry interval
+pub const SYNC_MILLIS: u64 = 25;            // SyncRequest retry interval
 ```
 
 ## Protocol Overview
@@ -142,16 +153,16 @@ A stops pinging → ViewServer advances to view 3: primary=B, backup=None
 
 ```
 Client → Request(cmd) → Primary
-Primary → ForwardRequest(cmd) → Backup
-Backup  → ForwardReply(result) → Primary
+Primary → BackupRequest(cmd) → Backup
+Backup  → BackupReply(result) → Primary
 Primary → Reply(result) → Client
 ```
 
 ### State transfer (primary gets a new backup)
 
 ```
-Primary → StateTransfer { view_num, app } → Backup
-Backup  → StateTransferAck { view_num } → Primary
+Primary → SyncRequest { view_num, app } → Backup
+Backup  → SyncReply { view_num } → Primary
 (Primary may now serve requests with backup participation)
 ```
 

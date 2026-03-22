@@ -5,8 +5,25 @@
 //! with a human-readable trace on invariant violations.
 
 use crate::predicate::StatePredicate;
-use crate::search::{bfs, dfs, SearchResult};
+use crate::search::{bfs, dfs, random_dfs, SearchResult, StepDescription};
 use crate::search_state::SearchState;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+/// Strategy for model-checking search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStrategy {
+    /// Breadth-first search — exhaustive, shortest traces.
+    Bfs,
+    /// Deterministic depth-first search with visited-set deduplication.
+    Dfs,
+    /// Random probe-based DFS matching Java's `RandomDFS` — no visited set,
+    /// random successor selection, time-bounded. Best for "random search" tests
+    /// with large state spaces.
+    RandomDfs,
+}
 
 /// Configuration for a model-checking search run.
 pub struct SearchConfig {
@@ -16,22 +33,118 @@ pub struct SearchConfig {
     pub invariants: Vec<StatePredicate<SearchState>>,
     /// Optional bound on trace length (number of steps from initial).
     pub max_depth: Option<usize>,
-    /// If `true`, use DFS; otherwise use BFS.
-    pub use_dfs: bool,
+    /// Search strategy to use.
+    pub strategy: SearchStrategy,
     /// Prune predicates: when any of these holds on a state, that state's
     /// successors are not explored (but the state itself is still checked
     /// against invariants and counted). This lets you bound an otherwise-
     /// infinite state space — e.g., stop exploring once a workload is done.
     pub prune: Vec<StatePredicate<SearchState>>,
+    /// Optional wall-clock time limit for the search (like Java's `maxTimeSecs`).
+    /// When the deadline is reached, the search returns `Exhausted` with
+    /// however many states were explored so far.
+    pub max_time: Option<Duration>,
 }
 
 /// Run a model-checking search with the given configuration.
 pub fn run_search(config: SearchConfig) -> SearchResult {
-    if config.use_dfs {
-        dfs(config.initial, &config.invariants, &config.prune, config.max_depth)
-    } else {
-        bfs(config.initial, &config.invariants, &config.prune, config.max_depth)
+    match config.strategy {
+        SearchStrategy::Bfs => bfs(
+            config.initial,
+            &config.invariants,
+            &config.prune,
+            config.max_depth,
+            config.max_time,
+        ),
+        SearchStrategy::Dfs => dfs(
+            config.initial,
+            &config.invariants,
+            &config.prune,
+            config.max_depth,
+            config.max_time,
+        ),
+        SearchStrategy::RandomDfs => random_dfs(
+            config.initial,
+            &config.invariants,
+            &config.prune,
+            config.max_depth,
+            config.max_time,
+        ),
     }
+}
+
+/// BFS to find a state satisfying `goal`, optionally filtering which steps to
+/// explore. Returns the first goal state found, or `None` if the search
+/// exhausts within `max_depth` or `max_time`.
+///
+/// `step_filter`, when provided, restricts which successor transitions are
+/// explored — only steps where `step_filter(step) == true` are taken. This is
+/// used to constrain BFS to e.g. only ViewServer activity during warm-up.
+pub fn find_goal_state(
+    initial: SearchState,
+    goal: impl Fn(&SearchState) -> bool,
+    step_filter: Option<&dyn Fn(&StepDescription) -> bool>,
+    max_depth: usize,
+    max_time: Option<Duration>,
+) -> Option<SearchState> {
+    let deadline = max_time.map(|d| Instant::now() + d);
+
+    if goal(&initial) {
+        return Some(initial);
+    }
+
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut frontier: VecDeque<(SearchState, usize)> = VecDeque::new();
+
+    let h = {
+        let mut hasher = DefaultHasher::new();
+        initial.hash(&mut hasher);
+        hasher.finish()
+    };
+    visited.insert(h);
+    frontier.push_back((initial, 0));
+
+    while let Some((state, depth)) = frontier.pop_front() {
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return None;
+            }
+        }
+
+        if depth >= max_depth {
+            continue;
+        }
+
+        for (step, next_state) in state.successors_with_steps() {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return None;
+                }
+            }
+
+            if let Some(filter) = &step_filter {
+                if !filter(&step) {
+                    continue;
+                }
+            }
+
+            let h = {
+                let mut hasher = DefaultHasher::new();
+                next_state.hash(&mut hasher);
+                hasher.finish()
+            };
+            if !visited.insert(h) {
+                continue;
+            }
+
+            if goal(&next_state) {
+                return Some(next_state);
+            }
+            frontier.push_back((next_state, depth + 1));
+        }
+    }
+
+    None
 }
 
 /// Assert that a [`SearchResult`] contains no invariant violation.
@@ -177,8 +290,9 @@ mod tests {
             initial,
             invariants: vec![],
             max_depth: None,
-            use_dfs: false,
+            strategy: SearchStrategy::Bfs,
             prune: vec![],
+            max_time: None,
         };
         let result = run_search(config);
         match result {
@@ -200,8 +314,9 @@ mod tests {
             initial,
             invariants: vec![network_empty],
             max_depth: None,
-            use_dfs: false,
+            strategy: SearchStrategy::Bfs,
             prune: vec![],
+            max_time: None,
         };
         let result = run_search(config);
         match result {
@@ -225,8 +340,9 @@ mod tests {
             initial,
             invariants: vec![],
             max_depth: None,
-            use_dfs: true,
+            strategy: SearchStrategy::Dfs,
             prune: vec![],
+            max_time: None,
         };
         let result = run_search(config);
         match result {
@@ -246,8 +362,9 @@ mod tests {
             initial,
             invariants: vec![],
             max_depth: None,
-            use_dfs: false,
+            strategy: SearchStrategy::Bfs,
             prune: vec![],
+            max_time: None,
         };
         let result = run_search(config);
         // Should not panic
@@ -264,8 +381,9 @@ mod tests {
             initial,
             invariants: vec![network_empty],
             max_depth: None,
-            use_dfs: false,
+            strategy: SearchStrategy::Bfs,
             prune: vec![],
+            max_time: None,
         };
         let result = run_search(config);
         assert_no_violation!(result);
