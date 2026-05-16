@@ -45,12 +45,12 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
         // todo!()
         match msg {
             GenericMsg::PaxosReply(reply) => {
-                if let Some(pending) = &self.pending {
-                    if reply.result.seq_num == pending.seq_num {
+                //if self.pending.is_some() {
+                    if reply.result.seq_num == self.seq_num {
                         self.result = Some(reply.result.result);
                         self.pending = None;
                     }
-                }
+                //}
             },
             _ => {}
         }
