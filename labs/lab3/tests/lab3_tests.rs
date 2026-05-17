@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
 use checker::{
-    assert_no_violation, run_search, KvCommand, KvResult, SearchConfig, SearchStrategy,
-    StatePredicate,
+    KvCommand, KvResult, SearchConfig, SearchStrategy, StatePredicate, assert_no_violation,
+    run_search,
 };
 use framework::{Address, Client, Node, Out};
 use lab3::{AMOCommand, Msg, PaxosClient, PaxosLogSlotStatus, PaxosServer, TimerMsg};
@@ -1075,8 +1075,8 @@ fn test16_tolerates_holes() {
     // Spawn 5 concurrent client threads, each doing sequential appends on
     // distinct keys for the lifetime of the test.
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     };
     let stop_flag = Arc::new(AtomicBool::new(false));
 

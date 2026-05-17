@@ -3,10 +3,10 @@
 use checker::{KvCommand, KvResult};
 use framework::{Address, Client, Node, Out};
 
-use crate::{AMOCommand, CLIENT_RETRY_MS, ClientTimer, PaxosRequest};
 use crate::amo::{GenericAMOCommand, PaxosCommand, PaxosResult};
 use crate::messages::GenericMsg;
 use crate::timers::TimerMsg;
+use crate::{AMOCommand, CLIENT_RETRY_MS, ClientTimer, PaxosRequest};
 
 // ---------------------------------------------------------------------------
 // GenericPaxosClient — student stub (generic over Command/Result)
@@ -46,12 +46,12 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
         match msg {
             GenericMsg::PaxosReply(reply) => {
                 //if self.pending.is_some() {
-                    if reply.result.seq_num == self.seq_num {
-                        self.result = Some(reply.result.result);
-                        self.pending = None;
-                    }
+                if reply.result.seq_num == self.seq_num {
+                    self.result = Some(reply.result.result);
+                    self.pending = None;
+                }
                 //}
-            },
+            }
             _ => {}
         }
     }
@@ -59,7 +59,8 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
     fn on_timer(&mut self, _timer: TimerMsg, out: &mut Out<Self>) {
         // todo!()
         if let Some(pending) = &self.pending {
-            if self.servers.len() > 0 { // Can't send if no servers known
+            if self.servers.len() > 0 {
+                // Can't send if no servers known
                 out.broadcast(
                     self.servers.clone(),
                     GenericMsg::PaxosRequest(PaxosRequest {
@@ -67,7 +68,11 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
                     }),
                 );
             }
-            out.set_timer(TimerMsg::ClientTimer(ClientTimer), crate::CLIENT_RETRY_MS, crate::CLIENT_RETRY_MS);
+            out.set_timer(
+                TimerMsg::ClientTimer(ClientTimer),
+                crate::CLIENT_RETRY_MS,
+                crate::CLIENT_RETRY_MS,
+            );
         }
     }
 }
@@ -97,7 +102,11 @@ impl Client for PaxosClient {
                 }),
             );
         }
-        out.set_timer(TimerMsg::ClientTimer(ClientTimer), CLIENT_RETRY_MS, CLIENT_RETRY_MS);
+        out.set_timer(
+            TimerMsg::ClientTimer(ClientTimer),
+            CLIENT_RETRY_MS,
+            CLIENT_RETRY_MS,
+        );
     }
 
     fn has_result(&self) -> bool {

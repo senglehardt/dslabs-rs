@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
 use checker::{
-    assert_no_violation, assert_space_exhausted, run_search, KvCommand, KvResult, SearchConfig,
-    SearchStrategy, StatePredicate,
+    KvCommand, KvResult, SearchConfig, SearchStrategy, StatePredicate, assert_no_violation,
+    assert_space_exhausted, run_search,
 };
 use framework::{Address, Client, Node, Out};
 use lab1::{AMOCommand, Msg, Request, SimpleClient, SimpleServer, TimerMsg};

@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
-use checker::{assert_no_violation, run_search, SearchConfig, SearchStrategy};
+use checker::{SearchConfig, SearchStrategy, assert_no_violation, run_search};
 use framework::{Address, Application, Client, Node, Out};
 use lab0::{Msg, Ping, PingApplication, PingClient, PingRequest, PingServer, Pong, TimerMsg};
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};

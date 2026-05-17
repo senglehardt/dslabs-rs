@@ -18,13 +18,13 @@ use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
 use checker::{
-    assert_no_violation, find_goal_state, run_search, KvCommand, KvResult, SearchConfig,
-    SearchStrategy, StatePredicate, StepDescription,
+    KvCommand, KvResult, SearchConfig, SearchStrategy, StatePredicate, StepDescription,
+    assert_no_violation, find_goal_state, run_search,
 };
 use framework::{Address, Client, Node, Out};
 use lab2::{
-    AMOCommand, GetView, Msg, PBClient, PBServer, Ping, PingCheckTimer, Reply, ReplyResult,
-    Request, TimerMsg, View, ViewServer, INITIAL_VIEWNUM, PING_CHECK_MS, PING_MS, STARTUP_VIEWNUM,
+    AMOCommand, GetView, INITIAL_VIEWNUM, Msg, PBClient, PBServer, PING_CHECK_MS, PING_MS, Ping,
+    PingCheckTimer, Reply, ReplyResult, Request, STARTUP_VIEWNUM, TimerMsg, View, ViewServer,
 };
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
@@ -1970,8 +1970,8 @@ fn test27_repeated_crashes() {
     std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 4));
 
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let stop_flag = Arc::new(AtomicBool::new(false));
     let total_servers = Arc::new(AtomicUsize::new(servers.len()));
@@ -2069,8 +2069,8 @@ fn test28_repeated_crashes_unreliable() {
     std::thread::sleep(Duration::from_millis(PING_CHECK_MS * 4));
 
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let stop_flag = Arc::new(AtomicBool::new(false));
     let total_servers = Arc::new(AtomicUsize::new(servers.len()));

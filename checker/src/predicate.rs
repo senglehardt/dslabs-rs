@@ -96,7 +96,6 @@ impl<S: 'static> StatePredicate<S> {
     }
 }
 
-
 impl<S> Clone for StatePredicate<S> {
     fn clone(&self) -> Self {
         StatePredicate {
@@ -342,8 +341,10 @@ mod tests {
     fn task_example_negate() {
         // From the task spec: StatePredicate::new("always true", |_| true).negate().check(&state) == false
         let state = ();
-        assert!(!StatePredicate::new("always true", |_: &()| true)
-            .negate()
-            .check(&state));
+        assert!(
+            !StatePredicate::new("always true", |_: &()| true)
+                .negate()
+                .check(&state)
+        );
     }
 }

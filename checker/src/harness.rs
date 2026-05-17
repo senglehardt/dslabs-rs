@@ -5,7 +5,7 @@
 //! with a human-readable trace on invariant violations.
 
 use crate::predicate::StatePredicate;
-use crate::search::{bfs, dfs, random_dfs, SearchResult, StepDescription};
+use crate::search::{SearchResult, StepDescription, bfs, dfs, random_dfs};
 use crate::search_state::SearchState;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};

@@ -163,7 +163,12 @@ impl Node for PingClient {
         match timer {
             TimerMsg::PingTimer(pt) => {
                 if self.pending_ping.as_ref() == Some(&pt.ping) && self.result.is_none() {
-                    out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: pt.ping.clone() }));
+                    out.send(
+                        self.server.clone(),
+                        Msg::PingRequest(PingRequest {
+                            ping: pt.ping.clone(),
+                        }),
+                    );
                     out.set_timer(TimerMsg::PingTimer(pt), PING_RETRY_MS, PING_RETRY_MS);
                 }
             }
@@ -179,8 +184,15 @@ impl Client for PingClient {
         //todo!()
         //store the ping, send PingRequest, set a retry timer
         self.pending_ping = Some(cmd.clone());
-        out.send(self.server.clone(), Msg::PingRequest(PingRequest { ping: cmd.clone() }));
-        out.set_timer(TimerMsg::PingTimer(PingTimer { ping: cmd }), PING_RETRY_MS, PING_RETRY_MS);
+        out.send(
+            self.server.clone(),
+            Msg::PingRequest(PingRequest { ping: cmd.clone() }),
+        );
+        out.set_timer(
+            TimerMsg::PingTimer(PingTimer { ping: cmd }),
+            PING_RETRY_MS,
+            PING_RETRY_MS,
+        );
     }
 
     fn has_result(&self) -> bool {
@@ -197,7 +209,7 @@ impl Client for PingClient {
 }
 
 /*
-Let me check how the framework drives the `Client` trait. 
+Let me check how the framework drives the `Client` trait.
 
 Searched codebase for "Client trait has_result get_result ClientWorker", 15 results
 
@@ -207,7 +219,7 @@ Yes, confirmed. The blocking wait happens entirely inside `ClientWorker` in the 
 2. The `ClientWorker`'s background event-loop thread delivers incoming messages/timers to your node's `handle()`/`on_timer()`. After every handler call it checks `has_result()` — if `true`, it sets `result_ready = true` and signals the `Condvar`.
 3. `issue()` then unblocks and calls your `get_result()` — at that point the result is **guaranteed to already be set**, so a plain `self.result.clone()` is all that's needed.
 
-This is exactly the same pattern as the Java version, where `getResult()` called `wait()` on a monitor and the message handler called `notifyAll()`. The Rust port just moved that synchronization into `ClientWorker` so the `Client` trait implementation stays simple. 
+This is exactly the same pattern as the Java version, where `getResult()` called `wait()` on a monitor and the message handler called `notifyAll()`. The Rust port just moved that synchronization into `ClientWorker` so the `Client` trait implementation stays simple.
 
 Read [](file:///home/steve/repos/dslabs-rs/runner/src/client_worker.rs#1-1), lines 1 to 30
 

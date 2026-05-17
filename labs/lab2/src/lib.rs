@@ -337,17 +337,15 @@ impl ViewServer {
     fn get_idle_server(&self) -> Option<&Address> {
         let primary = self.current_view.primary.as_ref();
         let backup = self.current_view.backup.as_ref();
-        self.pinged_since_last_ping_check
-            .iter()
-            .find(|addr| {
-                let live = self
-                    .missed_ping_check_timers
-                    .get(*addr)
-                    .copied()
-                    .unwrap_or(0)
-                    == 0;
-                Some(*addr) != primary && Some(*addr) != backup && live
-            })
+        self.pinged_since_last_ping_check.iter().find(|addr| {
+            let live = self
+                .missed_ping_check_timers
+                .get(*addr)
+                .copied()
+                .unwrap_or(0)
+                == 0;
+            Some(*addr) != primary && Some(*addr) != backup && live
+        })
     }
 
     fn sender_is_primary(&self, sender: &Address) -> bool {
@@ -378,7 +376,8 @@ impl ViewServer {
     }
 
     fn backup_missed_ping_check_timer(&self) -> bool {
-        self.current_view.backup
+        self.current_view
+            .backup
             .as_ref()
             .and_then(|addr| self.missed_ping_check_timers.get(addr))
             .copied()
@@ -411,14 +410,15 @@ impl Node for ViewServer {
         match msg {
             Msg::Ping(ping) => {
                 //todo!()
-                
+
                 // Update bookkeeping:
-                self.latest_pinged_view_num.insert(from.clone(), ping.view_num);
+                self.latest_pinged_view_num
+                    .insert(from.clone(), ping.view_num);
                 self.pinged_since_last_ping_check.insert(from.clone());
-                
+
                 if self.current_view.view_num == STARTUP_VIEWNUM {
                     // This is the first ping received by the ViewServer
-                    self.current_view = View{
+                    self.current_view = View {
                         view_num: INITIAL_VIEWNUM,
                         primary: Some(from.clone()),
                         backup: None,
@@ -450,12 +450,22 @@ impl Node for ViewServer {
                 {
                     self.advance_view(self.current_view.primary.clone(), Some(from.clone()));
                 }
-                out.send(from, Msg::ViewReply(ViewReply{ view: self.current_view.clone() }));  
+                out.send(
+                    from,
+                    Msg::ViewReply(ViewReply {
+                        view: self.current_view.clone(),
+                    }),
+                );
             }
             Msg::GetView(_) => {
                 // todo!()
                 // - `Msg::GetView(_)`: Reply with `Msg::ViewReply(ViewReply { view: self.current_view.clone() })`.
-                out.send(from, Msg::ViewReply(ViewReply{ view: self.current_view.clone() }));
+                out.send(
+                    from,
+                    Msg::ViewReply(ViewReply {
+                        view: self.current_view.clone(),
+                    }),
+                );
             }
             _ => {}
         }
@@ -471,7 +481,7 @@ impl Node for ViewServer {
             if self.current_view.view_num <= INITIAL_VIEWNUM {
                 self.pinged_since_last_ping_check.clear();
                 out.set_timer(TimerMsg::PingCheckTimer(t), PING_CHECK_MS, PING_CHECK_MS);
-                return
+                return;
             }
 
             // Need to advance view if primary has not acked since last timer firing
@@ -575,23 +585,26 @@ impl Node for PBServer {
 
                 // Only primary can handle requests
                 if !self.iam_primary() {
-                    return
+                    return;
                 }
 
                 if self.sync_request.is_some() || self.backup_request.is_some() {
-                    return
+                    return;
                 }
 
                 // Do not process command if views are not the same - return InvalidView to client
                 if req.view != self.current_view {
-                    out.send(from, Msg::Reply(Reply {
-                        result: ReplyResult::InvalidView(self.current_view.clone()),
-                        view: self.current_view.clone(),
-                    }));
-                    return
+                    out.send(
+                        from,
+                        Msg::Reply(Reply {
+                            result: ReplyResult::InvalidView(self.current_view.clone()),
+                            view: self.current_view.clone(),
+                        }),
+                    );
+                    return;
                 }
 
-                let amo_command = AMOCommand{
+                let amo_command = AMOCommand {
                     client: from.clone(),
                     command: req.command.command,
                     seq_num: req.command.seq_num,
@@ -606,11 +619,11 @@ impl Node for PBServer {
                 "already_executed" means amoCommand.sequenceNum() < this.maxSequenceNum.get(sender)
                 Meaning strictly less than (already executed)
                 Execute checks for equality ==, and returns a cached result for the current in-flight command
-                
+
                 In Rust:
                 Both execute and already_executed use >= seq_num:
                 cached.seq_num >= cmd.seq_num  // returns cached if same or higher
-                
+
                 The behavior is equivalent — Java just happens to use two maps to separate
                 "the latest result" from "the highest number seen," while Rust collapses
                 both into one map since AMOResult carries seq_num. The >= check in Rust
@@ -618,15 +631,18 @@ impl Node for PBServer {
                 So no, the Rust lab2 doesn't need a separate maxSequenceNum field — last_results
                 already encodes all the same information.
                 */
-                
+
                 // Handle all duplicate / stale requests (already executed requests)
                 // Last_results is per client - each has a latest result
                 if let Some(cached) = self.app.last_results.get(&amo_command.client) {
                     if cached.seq_num == amo_command.seq_num {
-                        out.send(from, Msg::Reply(Reply {
-                            result: ReplyResult::Amo(cached.clone()),
-                            view: self.current_view.clone(),
-                        }));
+                        out.send(
+                            from,
+                            Msg::Reply(Reply {
+                                result: ReplyResult::Amo(cached.clone()),
+                                view: self.current_view.clone(),
+                            }),
+                        );
                         return;
                     }
 
@@ -643,10 +659,11 @@ impl Node for PBServer {
                         .backup
                         .clone()
                         .expect("backup_exists() was true but current_view.backup was None");
-                    let backup_request = BackupRequest { 
+                    let backup_request = BackupRequest {
                         command: amo_command,
                         from_client: from,
-                        view_num: self.current_view.view_num };
+                        view_num: self.current_view.view_num,
+                    };
                     self.backup_request = Some(backup_request.clone());
                     out.send(backup, Msg::BackupRequest(backup_request.clone()));
                     out.set_timer(
@@ -659,7 +676,10 @@ impl Node for PBServer {
 
                 // If backup does not exist, execute.
                 let amo_result = self.app.execute(amo_command);
-                let r = Reply{result: ReplyResult::Amo(amo_result), view: self.current_view.clone()};
+                let r = Reply {
+                    result: ReplyResult::Amo(amo_result),
+                    view: self.current_view.clone(),
+                };
                 out.send(from, Msg::Reply(r));
             }
             Msg::ViewReply(vr) => {
@@ -671,12 +691,12 @@ impl Node for PBServer {
                 to the backup and wait for `StateTransferAck` before serving requests.
                  */
                 if vr.view.view_num == STARTUP_VIEWNUM || vr.view == self.current_view {
-                    return
+                    return;
                 }
-                
+
                 // If view changes, no server has been synced - this is to avoid sync only occurs once per view change
                 self.is_synced = false;
-                
+
                 // If view change, pending sync requests don't matter anymore
                 self.sync_request = None;
 
@@ -692,10 +712,13 @@ impl Node for PBServer {
                         // Execute if not already done, send result to client
                         if !self.app.already_executed(&br.command) {
                             let amo_result = self.app.execute(br.command.clone());
-                            out.send(br.command.client.clone(), Msg::Reply(Reply {
-                                result: ReplyResult::Amo(amo_result),
-                                view: vr.view.clone(),
-                            }));
+                            out.send(
+                                br.command.client.clone(),
+                                Msg::Reply(Reply {
+                                    result: ReplyResult::Amo(amo_result),
+                                    view: vr.view.clone(),
+                                }),
+                            );
                         }
                     }
                 }
@@ -721,10 +744,13 @@ impl Node for PBServer {
                     if let Some(br) = &self.backup_reply {
                         if !self.app.already_executed(&br.command) {
                             let amo_result = self.app.execute(br.command.clone());
-                            out.send(br.command.client.clone(), Msg::Reply(Reply {
-                                result: ReplyResult::Amo(amo_result),
-                                view: vr.view.clone(),
-                            }));
+                            out.send(
+                                br.command.client.clone(),
+                                Msg::Reply(Reply {
+                                    result: ReplyResult::Amo(amo_result),
+                                    view: vr.view.clone(),
+                                }),
+                            );
                         }
                     }
                 }
@@ -743,7 +769,7 @@ impl Node for PBServer {
                 }
                 this.backupReply = null;
                 */
-                
+
                 // Update current view - this is the purpose of handleViewReply - to keep the current view up to date
                 self.current_view = vr.view.clone();
 
@@ -776,7 +802,6 @@ impl Node for PBServer {
                     this.send(this.syncRequest, m.view().backup());
                     this.set(new SyncTimer(this.syncRequest), SYNC_MILLIS);
                 } */
-                 
             }
             Msg::BackupRequest(br) => {
                 // todo!()
@@ -797,18 +822,18 @@ impl Node for PBServer {
                     out.send(from, Msg::BackupReply(backup_reply));
                 }
                 /*
-                if (request.view().equals(this.currentView)) { // Do not perform backup until/unless we agree on view
-                    LOGGER.log(Level.FINER, this.address() + " received BACKUP request from " + sender);
-                    if (!this.app.alreadyExecuted(request.amoCommand())) { // Ignore stale requests
-                        this.backupReply = new BackupReply(request.amoCommand(), this.currentView); // Turn this on in case primary fails and need to complete request in handleViewChange
-                        AMOResult amoResult = (AMOResult) this.app.execute(request.amoCommand()); // AMOApplication requires execution of AMOCommand not Command
-                        LOGGER.log(Level.FINER, this.address() + " backup received reply from application for client: " + request.amoCommand().sender() + " with sequence number: " + amoResult.sequenceNum());
-                        this.send(this.backupReply, sender);
-                    }
-                } else { // Backup is the client of the primary - we don't respond to invalid requests
-                    LOGGER.log(Level.FINER, this.address() + " receiving INVALID BACKUP request from " + sender);
-                }
-         */
+                       if (request.view().equals(this.currentView)) { // Do not perform backup until/unless we agree on view
+                           LOGGER.log(Level.FINER, this.address() + " received BACKUP request from " + sender);
+                           if (!this.app.alreadyExecuted(request.amoCommand())) { // Ignore stale requests
+                               this.backupReply = new BackupReply(request.amoCommand(), this.currentView); // Turn this on in case primary fails and need to complete request in handleViewChange
+                               AMOResult amoResult = (AMOResult) this.app.execute(request.amoCommand()); // AMOApplication requires execution of AMOCommand not Command
+                               LOGGER.log(Level.FINER, this.address() + " backup received reply from application for client: " + request.amoCommand().sender() + " with sequence number: " + amoResult.sequenceNum());
+                               this.send(this.backupReply, sender);
+                           }
+                       } else { // Backup is the client of the primary - we don't respond to invalid requests
+                           LOGGER.log(Level.FINER, this.address() + " receiving INVALID BACKUP request from " + sender);
+                       }
+                */
             }
             Msg::BackupReply(br) => {
                 //todo!(); // Received by Primary
@@ -830,43 +855,49 @@ impl Node for PBServer {
                 */
                 // Backup complete, now execute the command on the local application, and return to client
                 if br.view == self.current_view {
-                    if !self.app.already_executed(&br.command) { // Ignore stale requests
+                    if !self.app.already_executed(&br.command) {
+                        // Ignore stale requests
                         let command = br.command.clone();
                         let amo_result = self.app.execute(command.clone());
-                        out.send(command.client, Msg::Reply(Reply {
-                            result: ReplyResult::Amo(amo_result),
-                            view: self.current_view.clone(),
-                        }));
+                        out.send(
+                            command.client,
+                            Msg::Reply(Reply {
+                                result: ReplyResult::Amo(amo_result),
+                                view: self.current_view.clone(),
+                            }),
+                        );
                     }
                     self.backup_request = None;
-                } else if let Some(backup_request) = self.backup_request.clone() { // In case view changed - don't want to send again
+                } else if let Some(backup_request) = self.backup_request.clone() {
+                    // In case view changed - don't want to send again
                     out.send(from, Msg::BackupRequest(backup_request.clone()));
-                    out.set_timer(TimerMsg::BackupRequestTimer(
-                        BackupRequestTimer { backup_request }),
+                    out.set_timer(
+                        TimerMsg::BackupRequestTimer(BackupRequestTimer { backup_request }),
                         BACKUP_REQUEST_MILLIS,
-                        BACKUP_REQUEST_MILLIS);
+                        BACKUP_REQUEST_MILLIS,
+                    );
                 }
                 /*
-                if (reply.view().equals(this.currentView)) {
-                    if (!this.app.alreadyExecuted(reply.amoCommand())) { // Ignore stale requests
-                        LOGGER.log(Level.FINER,this.address() + " primary received backup ack and returning reply to " + reply.amoCommand().sender());
-                        AMOResult amoResult = (AMOResult) this.app.execute(reply.amoCommand()); // AMOApplication requires execution of AMOCommand not Command
-                        Reply r = new Reply(amoResult.result(), amoResult.sequenceNum(), this.currentView); // Pass only the Result back to client
-                        this.send(r, reply.amoCommand().sender());
-                    }
-                    this.backupRequest = null;
-                } else if (this.backupRequest != null) { // In case view changed - don't want to send again
-                    this.send(this.backupRequest, sender);
-                    this.set(new BackupRequestTimer(this.backupRequest), SYNC_MILLIS);
-                }
-            }
-     */
-
+                           if (reply.view().equals(this.currentView)) {
+                               if (!this.app.alreadyExecuted(reply.amoCommand())) { // Ignore stale requests
+                                   LOGGER.log(Level.FINER,this.address() + " primary received backup ack and returning reply to " + reply.amoCommand().sender());
+                                   AMOResult amoResult = (AMOResult) this.app.execute(reply.amoCommand()); // AMOApplication requires execution of AMOCommand not Command
+                                   Reply r = new Reply(amoResult.result(), amoResult.sequenceNum(), this.currentView); // Pass only the Result back to client
+                                   this.send(r, reply.amoCommand().sender());
+                               }
+                               this.backupRequest = null;
+                           } else if (this.backupRequest != null) { // In case view changed - don't want to send again
+                               this.send(this.backupRequest, sender);
+                               this.set(new BackupRequestTimer(this.backupRequest), SYNC_MILLIS);
+                           }
+                       }
+                */
             }
             Msg::SyncRequest(sr) => {
                 //todo!()
                 // Backup receives a sync request
-                if sr.view_num == self.current_view.view_num { // Do not perform backup until/unless we agree on view
+                if sr.view_num == self.current_view.view_num {
+                    // Do not perform backup until/unless we agree on view
                     if !self.is_synced {
                         self.app = sr.app;
                     }
@@ -879,16 +910,16 @@ impl Node for PBServer {
                     );
                 }
                 /*
-                // Backup receives a sync request
-                if (request.view().equals(this.currentView)) { // Do not perform backup until/unless we agree on view
-                    LOGGER.log(Level.FINER, this.address() + " receiving SYNC request from " + sender);
-                    if (!isSynced) { this.app = request.app(); }
-                    this.isSynced = true;
-                    this.send(new SyncReply(this.currentView), sender);
-                } else { // Backup is the client of the primary - we don't respond to invalid requests
-                    LOGGER.log(Level.FINER, this.address() + " receiving INVALID SYNC request from " + sender);
-                }
-         */
+                       // Backup receives a sync request
+                       if (request.view().equals(this.currentView)) { // Do not perform backup until/unless we agree on view
+                           LOGGER.log(Level.FINER, this.address() + " receiving SYNC request from " + sender);
+                           if (!isSynced) { this.app = request.app(); }
+                           this.isSynced = true;
+                           this.send(new SyncReply(this.currentView), sender);
+                       } else { // Backup is the client of the primary - we don't respond to invalid requests
+                           LOGGER.log(Level.FINER, this.address() + " receiving INVALID SYNC request from " + sender);
+                       }
+                */
             }
             Msg::SyncReply(sr) => {
                 // todo!()
@@ -905,13 +936,13 @@ impl Node for PBServer {
                     );
                 }
                 /*
-                if (reply.view().equals(this.currentView)) {
-                    this.syncRequest = null; // Stops SyncTimer
-                } else if (this.syncRequest != null) { // In case view changed and syncRequest expired - don't want to send again
-                    this.send(this.syncRequest, sender);
-                    this.set(new SyncTimer(syncRequest), SYNC_MILLIS);
-                }
-         */
+                       if (reply.view().equals(this.currentView)) {
+                           this.syncRequest = null; // Stops SyncTimer
+                       } else if (this.syncRequest != null) { // In case view changed and syncRequest expired - don't want to send again
+                           this.send(this.syncRequest, sender);
+                           this.set(new SyncTimer(syncRequest), SYNC_MILLIS);
+                       }
+                */
             }
             _ => {}
         }
@@ -1000,7 +1031,7 @@ impl Node for PBClient {
 
     fn init(&mut self, out: &mut Out<Self>) {
         // todo!()
-        out.send(self.view_server.clone(), Msg::GetView(GetView{}));
+        out.send(self.view_server.clone(), Msg::GetView(GetView {}));
     }
 
     fn handle(&mut self, msg: Msg, _from: Address, out: &mut Out<Self>) {
@@ -1080,8 +1111,9 @@ impl Node for PBClient {
             // todo!()
             if self.pending.is_some() // Active Request
                 && self.seq_num == ct.seq_num
-            { // Ignore timers for stale requests (requests already served)
-                
+            {
+                // Ignore timers for stale requests (requests already served)
+
                 /* "The client should talk to the ViewServer (by sending a GetView
                 message) when the current primary seems to be dead (i.e., on ClientTimer)" */
                 out.send(self.view_server.clone(), Msg::GetView(GetView {}));
@@ -1165,10 +1197,7 @@ impl Client for PBClient {
                 command: amo_command,
                 view: self.current_view.clone(),
             };
-            out.send(
-                primary,
-                Msg::Request(request),
-            );
+            out.send(primary, Msg::Request(request));
         }
 
         out.set_timer(
@@ -1207,4 +1236,3 @@ impl Client for PBClient {
         self.result.clone().map(|r| r.result)
     }
 }
-

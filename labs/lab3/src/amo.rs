@@ -7,7 +7,7 @@ use std::hash::Hash;
 
 use checker::{KvCommand, KvResult};
 use framework::{Address, Message};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::kvstore::KVStore;
 
@@ -25,9 +25,7 @@ impl<R: framework::Result + Serialize + DeserializeOwned + Hash> PaxosResult for
 
 /// Bounds required on an Application for use with Paxos.
 pub trait PaxosApp:
-    framework::Application<Command: PaxosCommand, Result: PaxosResult>
-    + Serialize
-    + DeserializeOwned
+    framework::Application<Command: PaxosCommand, Result: PaxosResult> + Serialize + DeserializeOwned
 {
 }
 impl<A> PaxosApp for A
@@ -45,10 +43,7 @@ where
 /// At-most-once command wrapper. Carries the client identity and a sequence
 /// number so the server can deduplicate retransmissions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "C: Serialize",
-    deserialize = "C: DeserializeOwned"
-))]
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
 pub struct GenericAMOCommand<C> {
     pub client: Address,
     pub seq_num: u64,
@@ -58,10 +53,7 @@ impl<C: PaxosCommand> Message for GenericAMOCommand<C> {}
 
 /// At-most-once result wrapper.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "R: Serialize",
-    deserialize = "R: DeserializeOwned"
-))]
+#[serde(bound(serialize = "R: Serialize", deserialize = "R: DeserializeOwned"))]
 pub struct GenericAMOResult<R> {
     pub seq_num: u64,
     pub result: R,
@@ -98,10 +90,7 @@ impl<A: PaxosApp> GenericAMOApplication<A> {
     }
 
     /// Execute the command with at-most-once deduplication.
-    pub fn execute(
-        &mut self,
-        cmd: GenericAMOCommand<A::Command>,
-    ) -> GenericAMOResult<A::Result> {
+    pub fn execute(&mut self, cmd: GenericAMOCommand<A::Command>) -> GenericAMOResult<A::Result> {
         // If already executed (same seq_num for this client), return cached result.
         if let Some(cached) = self.last_results.get(&cmd.client)
             && cached.seq_num >= cmd.seq_num

@@ -12,10 +12,10 @@ pub mod timer_queue;
 pub use timer_queue::{TimerEntry, TimerQueue};
 
 pub mod search;
-pub use search::{bfs, dfs, random_dfs, SearchResult, StepDescription};
+pub use search::{SearchResult, StepDescription, bfs, dfs, random_dfs};
 
 pub mod trace_minimizer;
-pub use trace_minimizer::{minimize, Step};
+pub use trace_minimizer::{Step, minimize};
 
 pub mod harness;
-pub use harness::{find_goal_state, run_search, SearchConfig, SearchStrategy};
+pub use harness::{SearchConfig, SearchStrategy, find_goal_state, run_search};

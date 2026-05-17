@@ -5,7 +5,7 @@
 //! between node threads.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use framework::Address;
 

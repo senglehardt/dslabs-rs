@@ -6,13 +6,13 @@ use checker::KvCommand;
 use framework::{Address, Node, Out};
 use serde::{Deserialize, Serialize};
 
-use crate::{HEARTBEAT_CHECK_MS, HeartbeatCheckTimer, PaxosCommand};
+use crate::PaxosRequest;
 use crate::amo::{GenericAMOApplication, GenericAMOCommand, PaxosApp};
 use crate::ballot::Ballot;
 use crate::kvstore::KVStore;
 use crate::messages::GenericMsg;
-use crate::PaxosRequest;
 use crate::timers::TimerMsg;
+use crate::{HEARTBEAT_CHECK_MS, HeartbeatCheckTimer, PaxosCommand};
 
 // ---------------------------------------------------------------------------
 // PaxosLogSlotStatus — status of a log slot
@@ -107,6 +107,14 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     pub fn last_non_empty(&self) -> u64 {
         self.log.keys().next_back().copied().unwrap_or(0)
     }
+
+    /// Propose a new command from a client request. The server should start the Paxos protocol to get it chosen. The server should reply to the client
+    /// with the result once the command is chosen and executed. This is the main entry point for client requests to the PaxosServer. The server should handle this by initiating the Paxos protocol to get the
+    /// command chosen, and then executing it and replying to the client with the result once it's chosen and executed. The server should also handle retries if the client resends the same request.
+    /// This method is called by the client-facing code when a new client request arrives. The server should check if it has already seen this request (to handle retries), and if not, it should add it to its set of pending requests and start the Paxos protocol to get it chosen. Once the command is chosen and executed, the server should send a reply to the client with the result.
+    pub fn propose(&mut self, _command: GenericAMOCommand<A::Command>, _out: &mut Out<Self>) {
+        todo!()
+    }
 }
 
 impl<A: PaxosApp> Node for GenericPaxosServer<A> {
@@ -125,49 +133,78 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
     fn handle(
         &mut self,
         msg: GenericMsg<A::Command, A::Result>,
-        _from: Address,
-        _out: &mut Out<Self>,
+        from: Address,
+        out: &mut Out<Self>,
     ) {
         match msg {
             // ---------------------------------------------------------------
             // Replica
             // ---------------------------------------------------------------
             GenericMsg::PaxosRequest(request) => {
+                // Client -> Replica: incoming client request to be proposed.
+                eprintln!("[{}] Replica: PaxosRequest from {}", self.address, from);
                 unimplemented!()
-            },
+            }
             GenericMsg::Decide(decide) => {
+                // Leader -> Replica: a slot has been chosen; execute and reply.
+                eprintln!("[{}] Replica: Decide from {}", self.address, from);
                 unimplemented!()
-            },
+            }
 
             // ---------------------------------------------------------------
             // Leader
             // ---------------------------------------------------------------
             GenericMsg::Promise(promise) => {
+                // p1b: Acceptor -> Leader. Response to Prepare (p1a).
+                // Carries pvalues the acceptor has already accepted so the
+                // leader can compute pmax and determine safe commands for Phase 2.
+                eprintln!("[{}] Leader: Promise (p1b) from {}", self.address, from);
                 unimplemented!()
-            },
+            }
             GenericMsg::Accepted(accepted) => {
+                // p2b: Acceptor -> Leader. Response to Accept (p2a).
+                // Once a quorum of Accepted messages arrive for a slot,
+                // the value is chosen and the leader broadcasts Decide.
+                eprintln!("[{}] Leader: Accepted (p2b) from {}", self.address, from);
                 unimplemented!()
-            },
+            }
             GenericMsg::HeartbeatReply(heartbeat_reply) => {
+                // Leader stability: reply to a Heartbeat ping.
+                // Used by the active leader to confirm liveness of acceptors.
+                eprintln!("[{}] Leader: HeartbeatReply from {}", self.address, from);
                 unimplemented!()
-            },
+            }
 
             // ---------------------------------------------------------------
             // Acceptor
             // ---------------------------------------------------------------
             GenericMsg::Prepare(prepare) => {
+                // p1a: Leader -> Acceptor. Phase 1 request.
+                // The leader broadcasts Prepare(ballot) to claim a new ballot.
+                // Acceptor replies with Promise (p1b) if ballot > its current promise.
+                eprintln!("[{}] Acceptor: Prepare (p1a) from {}", self.address, from);
                 unimplemented!()
-            },
+            }
             GenericMsg::Accept(accept) => {
+                // p2a: Leader -> Acceptor. Phase 2 request.
+                // The leader sends Accept(ballot, slot, command) after winning Phase 1.
+                // Acceptor replies with Accepted (p2b) if ballot >= its current promise.
+                eprintln!("[{}] Acceptor: Accept (p2a) from {}", self.address, from);
                 unimplemented!()
-            },
+            }
 
             // ---------------------------------------------------------------
             // Leader stability
             // ---------------------------------------------------------------
             GenericMsg::Heartbeat(heartbeat) => {
+                // Leader stability: periodic ping from the active leader.
+                // Servers use this to detect leader failure via HeartbeatCheckTimer.
+                eprintln!(
+                    "[{}] Leader stability: Heartbeat from {}",
+                    self.address, from
+                );
                 unimplemented!()
-            },
+            }
 
             _ => {}
         }

@@ -65,7 +65,6 @@ impl SearchState {
     pub fn successors_with_steps(&self) -> Vec<(StepDescription, SearchState)> {
         use crate::search_state::AnyOut;
 
-
         let mut succs = Vec::new();
 
         // 1. Deliver each message in the network
@@ -89,10 +88,7 @@ impl SearchState {
                 // DO NOT remove the delivered message (at-least-once semantics)
 
                 if !out.timers.is_empty() {
-                    let node_timers = next_state
-                        .timers
-                        .entry(env.to.clone())
-                        .or_default();
+                    let node_timers = next_state.timers.entry(env.to.clone()).or_default();
                     for timer in out.timers {
                         node_timers.add(timer.timer_json, timer.min_ms, timer.max_ms);
                     }
@@ -141,10 +137,7 @@ impl SearchState {
                             .insert(crate::search_state::SearchEnvelope(msg));
                     }
                     if !out.timers.is_empty() {
-                        let node_timers = next_state
-                            .timers
-                            .entry(addr.clone())
-                            .or_default();
+                        let node_timers = next_state.timers.entry(addr.clone()).or_default();
                         for timer in out.timers {
                             node_timers.add(timer.timer_json, timer.min_ms, timer.max_ms);
                         }
@@ -383,10 +376,7 @@ pub fn dfs(
             let next_h = hash_state(&next_state);
             if !parents.contains_key(&next_h) {
                 states_explored += 1;
-                parents.insert(
-                    next_h,
-                    (state_hash, step, next_state.clone()),
-                );
+                parents.insert(next_h, (state_hash, step, next_state.clone()));
                 stack.push((next_state, next_h, depth + 1));
             }
         }
@@ -810,13 +800,7 @@ mod tests {
         // Without a time limit, random_dfs with no max_depth would run one
         // infinite probe. With a time limit, it should terminate.
         let initial = SearchState::new(vec![(Address::new("bad"), NodeBox::new(BadNode))]);
-        let result = random_dfs(
-            initial,
-            &[],
-            &[],
-            None,
-            Some(Duration::from_millis(100)),
-        );
+        let result = random_dfs(initial, &[], &[], None, Some(Duration::from_millis(100)));
         match result {
             SearchResult::Exhausted { states_explored } => {
                 assert!(states_explored > 1, "Should have explored multiple states");

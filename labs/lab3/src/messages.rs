@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use checker::{KvCommand, KvResult};
 use framework::Message;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::amo::{GenericAMOCommand, GenericAMOResult, PaxosCommand, PaxosResult};
 use crate::ballot::Ballot;
