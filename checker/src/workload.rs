@@ -7,6 +7,8 @@
 use std::fmt;
 use std::hash::Hash;
 
+use framework::Address;
+
 // ---------------------------------------------------------------------------
 // Workload trait
 // ---------------------------------------------------------------------------
@@ -38,14 +40,23 @@ pub trait Workload: Clone + fmt::Debug + PartialEq + Eq + Hash {
 // ---------------------------------------------------------------------------
 
 /// A simple key-value command for workload testing.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum KvCommand {
     Put { key: String, value: String },
     Get { key: String },
     Append { key: String, value: String },
+    /// Paxos reconfiguration: replace the server group with `new_servers`.
+    Reconfig { new_servers: Vec<Address> },
 }
 
-impl framework::Command for KvCommand {}
+impl framework::Command for KvCommand {
+    fn reconfig_servers(&self) -> Option<Vec<Address>> {
+        match self {
+            KvCommand::Reconfig { new_servers } => Some(new_servers.clone()),
+            _ => None,
+        }
+    }
+}
 
 /// Result of a KV command.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

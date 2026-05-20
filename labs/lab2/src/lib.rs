@@ -41,6 +41,7 @@ impl KVStore {
                 entry.push_str(&value);
                 KvResult::Ok
             }
+            KvCommand::Reconfig { .. } => KvResult::Ok,
         }
     }
 }

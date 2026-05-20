@@ -14,7 +14,7 @@ use crate::ballot::Ballot;
 // ---------------------------------------------------------------------------
 
 /// Client → server request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
 pub struct PaxosRequest<C> {
     pub command: GenericAMOCommand<C>,
@@ -48,6 +48,20 @@ pub struct Promise<C> {
     pub accepted: BTreeMap<u64, (Ballot, GenericAMOCommand<C>)>,
 }
 impl<C: PaxosCommand> Message for Promise<C> {}
+
+// ---------------------------------------------------------------------------
+// Replica → Leader
+// ---------------------------------------------------------------------------
+
+/// Replica → all leaders: propose a command for a slot.
+/// Sent by the Replica role after assigning a slot in `propose()`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
+pub struct Propose<C> {
+    pub slot: u64,
+    pub command: GenericAMOCommand<C>,
+}
+impl<C: PaxosCommand> Message for Propose<C> {}
 
 // ---------------------------------------------------------------------------
 // Phase 2: Consensus
@@ -115,6 +129,7 @@ impl Message for HeartbeatReply {}
 pub enum GenericMsg<C, R> {
     PaxosRequest(PaxosRequest<C>),
     PaxosReply(PaxosReply<R>),
+    Propose(Propose<C>),
     Prepare(Prepare),
     Promise(Promise<C>),
     Accept(Accept<C>),

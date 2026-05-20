@@ -78,6 +78,16 @@ pub trait Command: Clone + fmt::Debug + PartialEq + Eq + Hash + 'static {
     fn read_only(&self) -> bool {
         false
     }
+
+    /// If this command is a reconfiguration, returns the new set of server
+    /// addresses that should form the next Paxos group.  Returns `None` for
+    /// ordinary (non-reconfiguration) commands.
+    ///
+    /// The default implementation returns `None`.  Implementations that
+    /// support reconfiguration (e.g., `KvCommand::Reconfig`) override this.
+    fn reconfig_servers(&self) -> Option<Vec<Address>> {
+        None
+    }
 }
 
 /// The value returned by executing a [`Command`] on an [`Application`].

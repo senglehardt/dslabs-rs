@@ -16,8 +16,8 @@ use crate::kvstore::KVStore;
 // ---------------------------------------------------------------------------
 
 /// Bounds required on a command type for use with Paxos AMO wrappers.
-pub trait PaxosCommand: framework::Command + Serialize + DeserializeOwned {}
-impl<C: framework::Command + Serialize + DeserializeOwned> PaxosCommand for C {}
+pub trait PaxosCommand: framework::Command + Serialize + DeserializeOwned + Ord {}
+impl<C: framework::Command + Serialize + DeserializeOwned + Ord> PaxosCommand for C {}
 
 /// Bounds required on a result type for use with Paxos AMO wrappers.
 pub trait PaxosResult: framework::Result + Serialize + DeserializeOwned + Hash {}
@@ -42,7 +42,7 @@ where
 
 /// At-most-once command wrapper. Carries the client identity and a sequence
 /// number so the server can deduplicate retransmissions.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
 pub struct GenericAMOCommand<C> {
     pub client: Address,

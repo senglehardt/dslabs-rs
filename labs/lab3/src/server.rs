@@ -3,16 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use checker::KvCommand;
-use framework::{Address, Node, Out};
+use framework::{Address, Command as _, Node, Out};
 use serde::{Deserialize, Serialize};
 
-use crate::PaxosRequest;
 use crate::amo::{GenericAMOApplication, GenericAMOCommand, PaxosApp};
 use crate::ballot::Ballot;
 use crate::kvstore::KVStore;
 use crate::messages::GenericMsg;
 use crate::timers::TimerMsg;
-use crate::{HEARTBEAT_CHECK_MS, HeartbeatCheckTimer, PaxosCommand};
+use crate::{Accept, PaxosReply, PaxosRequest, Propose};
+use crate::{HeartbeatCheckTimer, PaxosCommand, HEARTBEAT_CHECK_MS, WINDOW};
 
 // ---------------------------------------------------------------------------
 // PaxosLogSlotStatus — status of a log slot
@@ -55,6 +55,9 @@ pub struct GenericPaxosServer<A: PaxosApp> {
     pub proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
     pub decisions: BTreeMap<u64, GenericAMOCommand<A::Command>>,
     pub leaders: BTreeSet<Address>,
+    /// `false` after this server has been reconfigured out of the cluster.
+    /// Equivalent to PMMC's `exit()` — once false, all message handlers are no-ops.
+    pub active: bool,
 }
 
 impl<A: PaxosApp> GenericPaxosServer<A> {
@@ -70,6 +73,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             proposals: BTreeMap::new(),
             decisions: BTreeMap::new(),
             leaders: BTreeSet::new(),
+            active: true,
         }
     }
 
@@ -82,13 +86,10 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     }
 
     /// First slot NOT yet garbage-collected. Default: 1.
-    /// Returns the lowest slot number that still exists in
-    /// the log — i.e., the first slot that hasn't been
-    /// garbage-collected. In Multi-Paxos, once a slot is
-    /// executed and all replicas have confirmed they've
-    /// learned it, it can be "cleared" (discarded) to reclaim
-    /// memory. This is sometimes called slot_out or the GC frontier.
-    /// Default is 1 because no slots have been cleared yet.
+    /// Returns the lowest slot number that still exists in the log — i.e., the first slot that
+    /// hasn't been garbage-collected. In Multi-Paxos, once a slot is executed and all replicas
+    /// have confirmed they've learned it, it can be "cleared" (discarded) to reclaim memory.
+    /// This is sometimes called the GC frontier. Default is 1 because no slots have been cleared.
     pub fn first_non_cleared(&self) -> u64 {
         // Minimum key that has not cleared
         self.log
@@ -98,22 +99,70 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             .unwrap_or(1)
     }
 
-    /// Last non-empty slot. Default: 0 (no non-empty slots).
-    /// Returns the highest slot number that has any state —
-    /// Accepted, Chosen, or Cleared. Slots beyond this are
-    /// truly Empty (never touched). The checker uses this
-    /// to know the extent of your log. Default is 0 because
-    /// the log is completely empty.
+    /// Last non-empty slot. Default: 0.
+    /// Returns the highest slot number that has any state — Accepted, Chosen, or Cleared.
+    /// Slots beyond this are truly Empty (never touched). The checker uses this to know the
+    /// extent of your log. Default is 0 because the log is completely empty.
     pub fn last_non_empty(&self) -> u64 {
         self.log.keys().next_back().copied().unwrap_or(0)
     }
 
-    /// Propose a new command from a client request. The server should start the Paxos protocol to get it chosen. The server should reply to the client
-    /// with the result once the command is chosen and executed. This is the main entry point for client requests to the PaxosServer. The server should handle this by initiating the Paxos protocol to get the
-    /// command chosen, and then executing it and replying to the client with the result once it's chosen and executed. The server should also handle retries if the client resends the same request.
-    /// This method is called by the client-facing code when a new client request arrives. The server should check if it has already seen this request (to handle retries), and if not, it should add it to its set of pending requests and start the Paxos protocol to get it chosen. Once the command is chosen and executed, the server should send a reply to the client with the result.
-    pub fn propose(&mut self, _command: GenericAMOCommand<A::Command>, _out: &mut Out<Self>) {
-        todo!()
+    /// Propose a new command from a client request.
+    ///
+    /// Assigns the command to the next available slot (`slot_in`) and sends
+    /// `Accept` messages to initiate Phase 2. Respects the `WINDOW` bound:
+    /// no new proposals are made while `slot_in >= slot_out + WINDOW`.
+    ///
+    /// Called from the `PaxosRequest` handler (and again after each `Decide`)
+    /// to drain pending requests into the proposal pipeline.
+    pub fn propose(&mut self, out: &mut Out<Self>) {
+        // while slot_in < slot_out + WINDOW ∧ ∃c ∈ requests
+        while self.slot_in < self.slot_out + WINDOW && !self.requests.is_empty() {
+            // Reconfig check: if slot_in-WINDOW was a reconfig, update leaders.
+            // `saturating_sub` is safe: slot 0 is never in `decisions`.
+            if let Some(decided) = self.decisions.get(&self.slot_in.saturating_sub(WINDOW)) {
+                if let Some(new_servers) = decided.command.reconfig_servers() {
+                    self.leaders = new_servers.into_iter().collect();
+                }
+            }
+
+            // if ∄c' : ⟨slot_in, c'⟩ ∈ decisions — only propose if not already decided.
+            if !self.decisions.contains_key(&self.slot_in) {
+                let request = self.requests.iter().next().cloned().unwrap();
+                self.requests.remove(&request);
+                let command = request.command;
+                let slot = self.slot_in;
+                self.proposals.insert(slot, command.clone());
+                // ∀λ ∈ leaders : send(λ, ⟨propose, slot_in, c⟩)
+                let leaders: Vec<_> = self.leaders.iter().cloned().collect();
+                for leader in leaders {
+                    out.send(leader, GenericMsg::Propose(Propose { slot, command: command.clone() }));
+                }
+            }
+
+            // slot_in always increments, whether or not we proposed.
+            self.slot_in += 1;
+        }
+    }
+
+    pub fn perform(&mut self, client: Address, seq_num: u64, command: A::Command, out: &mut Out<Self>) {
+        // Per PMMC: if duplicate or reconfig, just advance slot_out.
+        let is_duplicate = self.decisions.iter().any(|(slot, decided_cmd)| {
+            *slot < self.slot_out
+                && client == decided_cmd.client
+                && seq_num == decided_cmd.seq_num
+                && command == decided_cmd.command
+        });
+
+        if is_duplicate || command.reconfig_servers().is_some() {
+            self.slot_out += 1;
+            return;
+        }
+
+        let amo_command = GenericAMOCommand { client: client.clone(), command, seq_num };
+        let result = self.app.execute(amo_command);
+        self.slot_out += 1;
+        out.send(client, GenericMsg::PaxosReply(PaxosReply { result }));
     }
 }
 
@@ -136,73 +185,117 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
         from: Address,
         out: &mut Out<Self>,
     ) {
+        if !self.active {
+            return;
+        }
         match msg {
             // ---------------------------------------------------------------
-            // Replica
+            // This server is acting as: Replica
             // ---------------------------------------------------------------
             GenericMsg::PaxosRequest(request) => {
-                // Client -> Replica: incoming client request to be proposed.
+                // Receiver: Replica. Sender: Client.
+                // A new client command arrives; add to requests and call propose().
                 eprintln!("[{}] Replica: PaxosRequest from {}", self.address, from);
-                unimplemented!()
+                self.requests.insert(request);
+                self.propose(out);
             }
             GenericMsg::Decide(decide) => {
-                // Leader -> Replica: a slot has been chosen; execute and reply.
+                // Receiver: Replica. Sender: Leader.
+                // A slot is chosen; execute the command and reply to the client.
                 eprintln!("[{}] Replica: Decide from {}", self.address, from);
-                unimplemented!()
+                /*
+                // Reconfig commands bypass the AMO application layer — the replica Decide handler (when you implement it)
+                // should call cmd.command.reconfig_servers() and update self.leaders instead of calling self.app.execute().
+                if decide.command.command.reconfig_servers().is_some() {
+                    // TODO: Come back to this and confirm this matches the spirit of the paper PMMC
+                    self.leaders = decide.command.command.reconfig_servers().unwrap().into_iter().collect();
+                    if !self.leaders.contains(&self.address) {
+                        // PMMC: exit() — server is reconfigured out of the cluster.
+                        self.active = false;
+                        return;
+                    }
+                }
+                */
+                self.decisions.insert(decide.slot, decide.command.clone());
+                while let Some(decided_cmd) = self.decisions.get(&self.slot_out).cloned() {
+                    if let Some(proposed_cmd) = self.proposals.remove(&self.slot_out) {
+                        if proposed_cmd != decided_cmd {
+                            // Displaced by a different leader's decision — re-queue for later proposal.
+                            self.requests.insert(PaxosRequest {
+                                command: proposed_cmd,
+                            });
+                        }
+                    }
+                    self.perform(
+                        decided_cmd.client,
+                        decided_cmd.seq_num,
+                        decided_cmd.command,
+                        out,
+                    );
+                }
+                self.propose(out);
             }
 
             // ---------------------------------------------------------------
-            // Leader
+            // This server is acting as: Leader
             // ---------------------------------------------------------------
+            GenericMsg::Propose(propose) => {
+                // Receiver: Leader. Sender: Replica.
+                // A Replica has assigned slot `propose.slot` to a command.
+                // Initiate Phase 2 by broadcasting Accept (p2a) to all acceptors.
+                eprintln!(
+                    "[{}] Leader: Propose (slot {}) from {}",
+                    self.address, propose.slot, from
+                );
+                unimplemented!()
+            }
             GenericMsg::Promise(promise) => {
-                // p1b: Acceptor -> Leader. Response to Prepare (p1a).
-                // Carries pvalues the acceptor has already accepted so the
-                // leader can compute pmax and determine safe commands for Phase 2.
+                // Receiver: Leader. Sender: Acceptor. (p1b)
+                // Response to our Prepare (p1a). Carries already-accepted pvalues
+                // so we can compute pmax before starting Phase 2.
                 eprintln!("[{}] Leader: Promise (p1b) from {}", self.address, from);
                 unimplemented!()
             }
             GenericMsg::Accepted(accepted) => {
-                // p2b: Acceptor -> Leader. Response to Accept (p2a).
-                // Once a quorum of Accepted messages arrive for a slot,
-                // the value is chosen and the leader broadcasts Decide.
+                // Receiver: Leader. Sender: Acceptor. (p2b)
+                // Response to our Accept (p2a). Once a quorum reply,
+                // the slot is chosen and we broadcast Decide.
                 eprintln!("[{}] Leader: Accepted (p2b) from {}", self.address, from);
                 unimplemented!()
             }
             GenericMsg::HeartbeatReply(heartbeat_reply) => {
-                // Leader stability: reply to a Heartbeat ping.
-                // Used by the active leader to confirm liveness of acceptors.
+                // Receiver: Leader. Sender: Server.
+                // Acknowledgement of our Heartbeat ping; confirms liveness.
                 eprintln!("[{}] Leader: HeartbeatReply from {}", self.address, from);
                 unimplemented!()
             }
 
             // ---------------------------------------------------------------
-            // Acceptor
+            // This server is acting as: Acceptor
             // ---------------------------------------------------------------
             GenericMsg::Prepare(prepare) => {
-                // p1a: Leader -> Acceptor. Phase 1 request.
-                // The leader broadcasts Prepare(ballot) to claim a new ballot.
-                // Acceptor replies with Promise (p1b) if ballot > its current promise.
+                // Receiver: Acceptor. Sender: Leader. (p1a)
+                // Leader is claiming ballot `prepare.ballot`.
+                // Reply with Promise (p1b) if ballot > our current promise.
                 eprintln!("[{}] Acceptor: Prepare (p1a) from {}", self.address, from);
                 unimplemented!()
             }
             GenericMsg::Accept(accept) => {
-                // p2a: Leader -> Acceptor. Phase 2 request.
-                // The leader sends Accept(ballot, slot, command) after winning Phase 1.
-                // Acceptor replies with Accepted (p2b) if ballot >= its current promise.
+                // Receiver: Acceptor. Sender: Leader. (p2a)
+                // Leader proposes a command for a slot under `accept.ballot`.
+                // Reply with Accepted (p2b) if ballot >= our current promise.
                 eprintln!("[{}] Acceptor: Accept (p2a) from {}", self.address, from);
                 unimplemented!()
             }
 
             // ---------------------------------------------------------------
-            // Leader stability
+            // This server is acting as: Server (leader stability)
             // ---------------------------------------------------------------
             GenericMsg::Heartbeat(heartbeat) => {
-                // Leader stability: periodic ping from the active leader.
-                // Servers use this to detect leader failure via HeartbeatCheckTimer.
-                eprintln!(
-                    "[{}] Leader stability: Heartbeat from {}",
-                    self.address, from
-                );
+                // Receiver: Server. Sender: Leader.
+                // Periodic liveness ping from the active leader.
+                // Reply with HeartbeatReply; detect failure via HeartbeatCheckTimer.
+                eprintln!("[{}] Server: Heartbeat from {}", self.address, from);
                 unimplemented!()
             }
 
