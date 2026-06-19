@@ -8,9 +8,11 @@ framework = { workspace = true }
 checker = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = "0.1"
 
 [dev-dependencies]
 runner = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[test]]
 name = "lab3_tests"
