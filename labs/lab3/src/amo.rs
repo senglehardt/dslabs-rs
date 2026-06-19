@@ -16,7 +16,13 @@ use crate::kvstore::KVStore;
 // ---------------------------------------------------------------------------
 
 /// Bounds required on a command type for use with Paxos AMO wrappers.
-pub trait PaxosCommand: framework::Command + Serialize + DeserializeOwned + Ord {}
+pub trait PaxosCommand:
+    framework::Command
+    + Serialize
+    + DeserializeOwned
+    + Ord
+{
+}
 impl<C: framework::Command + Serialize + DeserializeOwned + Ord> PaxosCommand for C {}
 
 /// Bounds required on a result type for use with Paxos AMO wrappers.

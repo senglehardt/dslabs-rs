@@ -1,6 +1,6 @@
 //! Paxos protocol messages (generic over Command/Result types).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use checker::{KvCommand, KvResult};
 use framework::Message;
@@ -35,19 +35,25 @@ impl<R: PaxosResult> Message for PaxosReply<R> {}
 
 /// Leader candidate → all servers: propose new ballot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Prepare {
+pub struct P1a {
+    pub scout_sequence_num: u64,
     pub ballot: Ballot,
 }
-impl Message for Prepare {}
+impl Message for P1a {}
 
-/// Server → leader candidate: promise to not accept lower ballots.
+/// Server → leader candidate: promise (P1b) to not accept lower ballots.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
-pub struct Promise<C> {
+#[serde(bound(
+    serialize = "C: Serialize + Ord",
+    deserialize = "C: DeserializeOwned + Ord"
+))]
+// TODO: Consider whether to use a vec instead of a BTreeSet here and elsewhere.
+pub struct P1b<C> {
+    pub scout_sequence_num: u64,
     pub ballot: Ballot,
-    pub accepted: BTreeMap<u64, (Ballot, GenericAMOCommand<C>)>,
+    pub accepted: BTreeSet<PValue<C>>,//BTreeMap<u64, (Ballot, GenericAMOCommand<C>)>,
 }
-impl<C: PaxosCommand> Message for Promise<C> {}
+impl<C: PaxosCommand> Message for P1b<C> {}
 
 // ---------------------------------------------------------------------------
 // Replica → Leader
@@ -67,23 +73,32 @@ impl<C: PaxosCommand> Message for Propose<C> {}
 // Phase 2: Consensus
 // ---------------------------------------------------------------------------
 
-/// Leader → all servers: propose a command for a slot.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
-pub struct Accept<C> {
+pub struct PValue<C> {
     pub ballot: Ballot,
     pub slot: u64,
     pub command: GenericAMOCommand<C>,
 }
-impl<C: PaxosCommand> Message for Accept<C> {}
+impl<C: PaxosCommand> Message for PValue<C> {}
 
-/// Server → leader: accepted the proposal.
+/// Leader → all servers: propose a command for a slot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Accepted {
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
+pub struct P2a<C> {
+    pub commander_sequence_num: u64,
+    pub pvalue: PValue<C>,
+}
+impl<C: PaxosCommand> Message for P2a<C> {}
+
+/// Server → leader: accepted (P2b) the proposal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct P2b {
+    pub commander_sequence_num: u64,
     pub ballot: Ballot,
     pub slot: u64,
 }
-impl Message for Accepted {}
+impl Message for P2b {}
 
 /// Leader → all servers: slot is decided.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,6 +108,24 @@ pub struct Decide<C> {
     pub command: GenericAMOCommand<C>,
 }
 impl<C: PaxosCommand> Message for Decide<C> {}
+
+/// adopted the ballot
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "C: Serialize + Ord",
+    deserialize = "C: DeserializeOwned + Ord"
+))]
+pub struct Adopted<C> {
+    pub ballot: Ballot,
+    pub accepted: BTreeSet<PValue<C>>,
+}
+impl<C: PaxosCommand> Message for Adopted<C> {}
+
+// preempted by a higher ballot
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Preempted {
+    pub ballot_leader: Ballot,
+}
 
 // ---------------------------------------------------------------------------
 // Leader stability
@@ -123,17 +156,19 @@ impl Message for HeartbeatReply {}
 /// Unified message enum for Paxos (generic over Command/Result types).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(bound(
-    serialize = "C: Serialize, R: Serialize",
-    deserialize = "C: DeserializeOwned, R: DeserializeOwned"
+    serialize = "C: Serialize + Ord, R: Serialize",
+    deserialize = "C: DeserializeOwned + Ord, R: DeserializeOwned"
 ))]
 pub enum GenericMsg<C, R> {
     PaxosRequest(PaxosRequest<C>),
     PaxosReply(PaxosReply<R>),
     Propose(Propose<C>),
-    Prepare(Prepare),
-    Promise(Promise<C>),
-    Accept(Accept<C>),
-    Accepted(Accepted),
+    Prepare(P1a), // p1a // Prepare
+    Promise(P1b<C>), // p1b // Promise
+    Accept(P2a<C>), // p2a // Accept
+    Accepted(P2b), // p2b // Accepted
+    Adopted(Adopted<C>),
+    Preempted(Preempted),
     Decide(Decide<C>),
     Heartbeat(Heartbeat<C>),
     HeartbeatReply(HeartbeatReply),

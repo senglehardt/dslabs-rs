@@ -1,17 +1,18 @@
 //! PaxosServer — the Paxos consensus node (generic over Application).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hash;
 
 use checker::KvCommand;
-use framework::{Address, Command as _, Node, Out};
+use framework::{Address, Command, Node, Out};
 use serde::{Deserialize, Serialize};
 
 use crate::amo::{GenericAMOApplication, GenericAMOCommand, PaxosApp};
-use crate::ballot::Ballot;
+use crate::ballot::{Ballot, INITIAL_BALLOT_NUM};
 use crate::kvstore::KVStore;
 use crate::messages::GenericMsg;
 use crate::timers::TimerMsg;
-use crate::{Accept, PaxosReply, PaxosRequest, Propose};
+use crate::{Adopted, PaxosReply, PaxosRequest, P1a, P2a, P1b, PValue, P2b, Preempted, Propose};
 use crate::{HeartbeatCheckTimer, PaxosCommand, HEARTBEAT_CHECK_MS, WINDOW};
 
 // ---------------------------------------------------------------------------
@@ -39,41 +40,121 @@ pub struct LogEntry<C: PaxosCommand> {
 }
 
 // ---------------------------------------------------------------------------
+// Commander and Scout State
+// ---------------------------------------------------------------------------
+// TODO: eventually migrate to threads, asynchronous mpsc, or some other isolated state management. For now, we can keep this state in the main server struct and just be careful to update it correctly in the handlers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CommanderState<C> {
+    leader: Address,
+    wait_for: BTreeSet<Address>,
+    pvalue: PValue<C>,
+    /*
+    ballot: Ballot,
+    slot: u64,
+    command: GenericAMOCommand<C>,
+    */
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ScoutState<C> {
+    leader: Address,
+    ballot: Option<Ballot>,
+    wait_for: BTreeSet<Address>,
+    pvalues: BTreeSet<PValue<C>>
+}
+
+// ---------------------------------------------------------------------------
 // GenericPaxosServer — student stub (generic over Application)
 // ---------------------------------------------------------------------------
-
+// TODO: Notice that server type must be hashable because of framework::Node trait definition; confirm this is necessary and remove if possile; ideally we would use hashmaps below, which is not currently possible
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GenericPaxosServer<A: PaxosApp> {
     pub address: Address,
     pub servers: Vec<Address>,
+
+    // Replica state
     pub app: GenericAMOApplication<A>,
     // TODO: students add fields here for Paxos state (ballot, log, etc.)
     pub slot_in: u64,
     pub slot_out: u64,
-    pub log: BTreeMap<u64, LogEntry<A::Command>>,
     pub requests: BTreeSet<PaxosRequest<A::Command>>,
-    pub proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
+    pub replica_proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
     pub decisions: BTreeMap<u64, GenericAMOCommand<A::Command>>,
-    pub leaders: BTreeSet<Address>,
-    /// `false` after this server has been reconfigured out of the cluster.
-    /// Equivalent to PMMC's `exit()` — once false, all message handlers are no-ops.
+
+    // Acceptor state
+    pub ballot_acceptor: Option<Ballot>,
+    pub accepted: BTreeSet<PValue<A::Command>>,
+
+    // Leader State
     pub active: bool,
+    pub leader_proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
+    pub ballot_leader: Option<Ballot>,
+
+    // TODO: Consider creating threads for Commander and Scout
+    // Scout state
+    pub scout_sequence_num: u64,
+    pub scout_state: BTreeMap<u64, ScoutState<A::Command>>, // scout_sequence_num -> scout state (leader, wait_for, pvalues)
+    /*
+    pub leader_scout: Option<Address>,
+    pub wait_for_scout: BTreeSet<Address>,
+    pub scout_pvalues: BTreeSet<PValue<A::Command>>, // Leader (scout)
+    */
+
+    // Commander state
+    pub commander_sequence_num: u64,
+    pub commander_state: BTreeMap<u64, CommanderState<A::Command>>, // commander_sequence_num -> commander state (leader, wait_for)
+    /*
+    pub leader_commander: Option<Address>,
+    pub wait_for_commander: BTreeMap<u64, BTreeSet<Address>>,
+    pub commander_sequence_num: u64,
+    */
+
+    pub leaders: Vec<Address>, // Determine if we need this
+    pub log: BTreeMap<u64, LogEntry<A::Command>>,
 }
 
 impl<A: PaxosApp> GenericPaxosServer<A> {
     pub fn new(address: Address, servers: Vec<Address>, app: A) -> Self {
         GenericPaxosServer {
-            address,
-            servers,
+            address: address.clone(),
+            servers: servers.clone(),
+
+            // Replica State
             app: GenericAMOApplication::new(app),
-            slot_in: 1,
-            slot_out: 0,
-            log: BTreeMap::new(),
+            slot_in: 1, // Relates to proposals
+            slot_out: 1, // Relates to decisions
             requests: BTreeSet::new(),
-            proposals: BTreeMap::new(),
+            replica_proposals: BTreeMap::new(),
             decisions: BTreeMap::new(),
-            leaders: BTreeSet::new(),
+
+            // Acceptor State
+            accepted: BTreeSet::new(),
+            ballot_acceptor: Some(Ballot { seq_num: INITIAL_BALLOT_NUM, address: address.clone() }),
+
+            // Leader State
             active: true,
+            leader_proposals: BTreeMap::new(),
+            ballot_leader: Some(Ballot { seq_num: INITIAL_BALLOT_NUM, address: address.clone() }),
+            
+            // Scout State
+            scout_sequence_num: 0,
+            scout_state: BTreeMap::new(), // scout_sequence_num -> scout state (leader, wait_for, pvalues)
+            /*
+            leader_scout: None, // TODO: need this to be part of a scout thread instance
+            wait_for_scout: BTreeSet::new(),
+            scout_pvalues: BTreeSet::new(),
+            */
+
+            // Commander State
+            commander_sequence_num: 0,
+            commander_state: BTreeMap::new(), // commander_sequence_num -> commander state (leader, wait_for)
+            /*
+            leader_commander: None, // TODO: need this to be part of a commander thread instance
+            wait_for_commander: BTreeMap::new(),
+            commander_sequence_num: 0,
+            */
+            log: BTreeMap::new(),
+            leaders: servers,
         }
     }
 
@@ -89,7 +170,8 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     /// Returns the lowest slot number that still exists in the log — i.e., the first slot that
     /// hasn't been garbage-collected. In Multi-Paxos, once a slot is executed and all replicas
     /// have confirmed they've learned it, it can be "cleared" (discarded) to reclaim memory.
-    /// This is sometimes called the GC frontier. Default is 1 because no slots have been cleared.
+    /// This is sometimes called the GC frontier. With 1-based slot numbering,
+    /// default is 1 because no slots have been cleared.
     pub fn first_non_cleared(&self) -> u64 {
         // Minimum key that has not cleared
         self.log
@@ -102,7 +184,8 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     /// Last non-empty slot. Default: 0.
     /// Returns the highest slot number that has any state — Accepted, Chosen, or Cleared.
     /// Slots beyond this are truly Empty (never touched). The checker uses this to know the
-    /// extent of your log. Default is 0 because the log is completely empty.
+    /// extent of your log. Even with 1-based slots, default is 0 when the log
+    /// is empty (i.e., "no non-empty slot yet").
     pub fn last_non_empty(&self) -> u64 {
         self.log.keys().next_back().copied().unwrap_or(0)
     }
@@ -128,11 +211,10 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
             // if ∄c' : ⟨slot_in, c'⟩ ∈ decisions — only propose if not already decided.
             if !self.decisions.contains_key(&self.slot_in) {
-                let request = self.requests.iter().next().cloned().unwrap();
-                self.requests.remove(&request);
+                let request = self.requests.pop_first().unwrap();
                 let command = request.command;
-                let slot = self.slot_in;
-                self.proposals.insert(slot, command.clone());
+                let slot = self.slot_in; // capure value to use in both proposals and send to leader
+                self.replica_proposals.insert(slot, command.clone());
                 // ∀λ ∈ leaders : send(λ, ⟨propose, slot_in, c⟩)
                 let leaders: Vec<_> = self.leaders.iter().cloned().collect();
                 for leader in leaders {
@@ -146,6 +228,9 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     }
 
     pub fn perform(&mut self, client: Address, seq_num: u64, command: A::Command, out: &mut Out<Self>) {
+        
+        // TODO: Fix missing loop here most likely (possibly for garbage collection)
+
         // Per PMMC: if duplicate or reconfig, just advance slot_out.
         let is_duplicate = self.decisions.iter().any(|(slot, decided_cmd)| {
             *slot < self.slot_out
@@ -164,6 +249,87 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         self.slot_out += 1;
         out.send(client, GenericMsg::PaxosReply(PaxosReply { result }));
     }
+
+    pub fn broadcast_other_servers(&self, msg: GenericMsg<A::Command, A::Result>, out: &mut Out<Self>) {
+        for server in &self.servers {
+            if *server != self.address {
+                out.send(server.clone(), msg.clone());
+            }
+        }
+    }
+
+    pub fn spawn_scout(&mut self, out: &mut Out<Self>) {
+        self.scout_sequence_num += 1;
+        self.scout_state.insert(self.scout_sequence_num, ScoutState {
+            leader: self.address.clone(),
+            wait_for: self.servers.iter().cloned().collect(),
+            ballot: None,
+            pvalues: BTreeSet::new(),
+        });
+        for server in &self.servers {
+            let message = P1a {
+                scout_sequence_num: self.scout_sequence_num,
+                ballot: self.ballot_leader.clone().unwrap()
+            };
+            out.send(
+                server.clone(),
+                GenericMsg::Prepare(message),
+            );
+        // TODO: fix this send to not send to oneself or consider broadcast
+        }
+    }
+    /*
+    private void startPhase1Scout() { // Leader Election
+        this.waitforScout.clear(); // Each follower should only have 1 leader election going on at the same time
+        this.waitforScout = new HashSet<>(Arrays.asList(this.servers));
+        this.scoutPvalues = new HashSet<>();
+        BallotRequestP1a request = new BallotRequestP1a(
+                this.ballotLeader); // This ballot is used as the original spawning value in the Scout temp environment
+        this.broadcastOtherServers(request); // Scout sends P1a request to all acceptors
+        set(new P1ARequestTimer(request), P1A_REQUEST_MILLIS);
+        this.handleBallotRequestP1a(request, this.address());
+    }
+    */
+
+    pub fn spawn_commander(&mut self, out: &mut Out<Self>) {
+        self.commander_sequence_num += 1;
+        self.commander_state.insert(
+            self.commander_sequence_num,
+            CommanderState {
+                leader: self.address.clone(),
+                wait_for: self.servers.iter().cloned().collect(),
+                pvalue: PValue {
+                    ballot: self.ballot_leader.clone().unwrap(),
+                    slot: self.slot_in - 1, // Propose was called with slot_in, but slot_in is incremented after the propose call, so the correct slot is slot_in - 1
+                    command: self.replica_proposals.get(&(self.slot_in - 1)).unwrap().clone(),
+                },
+            }
+        );
+
+        /*
+        let pvalue = PValue {
+            ballot: self.ballot_leader.clone().unwrap(),
+            slot: propose.slot,
+            command: propose.command.clone(),
+        };
+        for server in &self.servers {
+            out.send(server.clone(), GenericMsg::Accept(pvalue.clone()));
+            self.commander_sequence_num += 1; // We can replace this with slotNum in this function
+            self.wait_for_commander.insert(self.commander_sequence_num, value);
+            // private Map<Integer, Set<Address>> waitforCommander;
+        }
+        */
+        /*
+        this.commanderSequenceNum++; // We can replace this with slotNum in this function
+        this.waitforCommander.put(this.commanderSequenceNum, new HashSet<>(Arrays.asList(this.servers)));
+        BallotRequestP2a request = new BallotRequestP2a(
+                this.ballotLeader, slotNum, command, // These are used as the original spawning values in the Commander temp environment
+                this.commanderSequenceNum);
+        this.broadcastOtherServers(request); // Commander sends P2a request to all acceptors
+        set(new P2ARequestTimer(request), P2A_REQUEST_MILLIS);
+        this.handleBallotRequestP2a(request, this.address()); // Broadcast before calling own method
+        */
+    }
 }
 
 impl<A: PaxosApp> Node for GenericPaxosServer<A> {
@@ -177,6 +343,11 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             HEARTBEAT_CHECK_MS,
             HEARTBEAT_CHECK_MS,
         );
+        println!("Leader {} Spawning scout", self.address);
+
+        // Starting phase 1 scout for leader election. Each server starts as a leader candidate.
+        // Leader begins by spawning a scout thread to run Phase 1 and send Prepare (p1a) to all acceptors.
+        self.spawn_scout(out);
     }
 
     fn handle(
@@ -185,9 +356,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
         from: Address,
         out: &mut Out<Self>,
     ) {
-        if !self.active {
-            return;
-        }
         match msg {
             // ---------------------------------------------------------------
             // This server is acting as: Replica
@@ -218,7 +386,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 */
                 self.decisions.insert(decide.slot, decide.command.clone());
                 while let Some(decided_cmd) = self.decisions.get(&self.slot_out).cloned() {
-                    if let Some(proposed_cmd) = self.proposals.remove(&self.slot_out) {
+                    if let Some(proposed_cmd) = self.replica_proposals.remove(&self.slot_out) {
                         if proposed_cmd != decided_cmd {
                             // Displaced by a different leader's decision — re-queue for later proposal.
                             self.requests.insert(PaxosRequest {
@@ -242,22 +410,94 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             GenericMsg::Propose(propose) => {
                 // Receiver: Leader. Sender: Replica.
                 // A Replica has assigned slot `propose.slot` to a command.
-                // Initiate Phase 2 by broadcasting Accept (p2a) to all acceptors.
+                // Initiate Phase 2 by broadcasting PValue (p2a) to all acceptors.
                 eprintln!(
                     "[{}] Leader: Propose (slot {}) from {}",
                     self.address, propose.slot, from
                 );
+                
+                if !self.leader_proposals.contains_key(&propose.slot) {
+                    self.leader_proposals.insert(propose.slot, propose.command.clone());
+                    
+                    if self.active {
+                        // Spawn commander - broadcast Accepted(P2b) to all acceptors
+                        self.spawn_commander(out);
+                        
+                        /*
+                        //TODO: consider converting this.commanderSequenceNum to slotNum
+                        private void startPhase2Commander(int slotNum, AMOCommand command) { // Slot Configuration
+                            this.commanderSequenceNum++; // We can replace this with slotNum in this function
+                            this.waitforCommander.put(this.commanderSequenceNum, new HashSet<>(Arrays.asList(this.servers)));
+                            BallotRequestP2a request = new BallotRequestP2a(
+                                    this.ballotLeader, slotNum, command, // These are used as the original spawning values in the Commander temp environment
+                                    this.commanderSequenceNum);
+                            this.broadcastOtherServers(request); // Commander sends P2a request to all acceptors
+                            set(new P2ARequestTimer(request), P2A_REQUEST_MILLIS);
+                            this.handleBallotRequestP2a(request, this.address()); // Broadcast before calling own method
+                        }
+                        */
+
+                    }
+                }
+            }
+            GenericMsg::Adopted(adopted) => {
+                // Receiver: Leader. Sender: Scout.
+                // A quorum of acceptors adopted our ballot; we are now the leader.
+                // Phase 1 is complete; begin Phase 2 with the pmax information from the scout.
+                eprintln!("[{}] Leader: Adopted (ballot {}) from {}", self.address, adopted.ballot.seq_num, from);
                 unimplemented!()
             }
-            GenericMsg::Promise(promise) => {
-                // Receiver: Leader. Sender: Acceptor. (p1b)
+            GenericMsg::Preempted(preempted) => {
+                // Receiver: Leader. Sender: Scout or Commander.
+                // Another leader has a higher ballot; update ballot and re-run leader election (Phase 1).
+                eprintln!("[{}] Leader: Preempted by ballot {} from {}", self.address, preempted.ballot_leader.seq_num, from);
+                unimplemented!()
+            }
+            // Scout
+            GenericMsg::Promise(mut p1b) => {
+                // Receiver: Leader. Sender: Acceptor. (Received p1b)
                 // Response to our Prepare (p1a). Carries already-accepted pvalues
                 // so we can compute pmax before starting Phase 2.
                 eprintln!("[{}] Leader: Promise (p1b) from {}", self.address, from);
-                unimplemented!()
+                if let Some(ballot_leader) = self.ballot_leader.as_ref() {
+                    if ballot_leader.seq_num == p1b.ballot.seq_num
+                        && self
+                            .scout_state
+                            .get(&p1b.scout_sequence_num)
+                            .map(|state| state.wait_for.contains(&from))
+                            .unwrap_or(false)
+                    {
+                        let state 
+                            = self.scout_state.get_mut(&p1b.scout_sequence_num).unwrap();
+                        state.pvalues.append(&mut p1b.accepted);
+                        state.wait_for.remove(&from);
+                        if (state.wait_for.len() as f64) < (self.servers.len() as f64) / 2.0 {
+                            // Quorum of promises received — pmax is now in self.scout_pvalues.
+                            // TODO: Send adopted message to self to trigger Phase 2 with the pmax information.
+                            out.send(
+                                state.leader.clone(), //self.address.clone(), // Technically these are the same
+                                GenericMsg::Adopted(Adopted {
+                                    ballot: state.ballot.clone().unwrap(),
+                                    accepted: state.pvalues.clone(),
+                                }),
+                            );
+                            self.scout_state.remove(&p1b.scout_sequence_num);
+                        }
+                    } else {
+                        let state 
+                            = self.scout_state.get_mut(&p1b.scout_sequence_num).unwrap();
+                        out.send(
+                            state.leader.clone(), //self.address.clone(), // Technically these are the same
+                            GenericMsg::Preempted(Preempted {
+                                ballot_leader: p1b.ballot,
+                            }),
+                        );
+                    }
+                }
             }
-            GenericMsg::Accepted(accepted) => {
-                // Receiver: Leader. Sender: Acceptor. (p2b)
+            // Commander
+            GenericMsg::Accepted(p2b) => {
+                // Receiver: Leader. Sender: Acceptor. (Received p2b)
                 // Response to our Accept (p2a). Once a quorum reply,
                 // the slot is chosen and we broadcast Decide.
                 eprintln!("[{}] Leader: Accepted (p2b) from {}", self.address, from);
@@ -273,19 +513,36 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             // ---------------------------------------------------------------
             // This server is acting as: Acceptor
             // ---------------------------------------------------------------
-            GenericMsg::Prepare(prepare) => {
-                // Receiver: Acceptor. Sender: Leader. (p1a)
+            GenericMsg::Prepare(p1a) => {
+                // Receiver: Acceptor. Sender: Leader. (Received p1a)
                 // Leader is claiming ballot `prepare.ballot`.
                 // Reply with Promise (p1b) if ballot > our current promise.
-                eprintln!("[{}] Acceptor: Prepare (p1a) from {}", self.address, from);
-                unimplemented!()
+                eprintln!("[{}] Acceptor: Received Prepare (p1a) from {}", self.address, from);
+                if p1a.ballot.seq_num > self.ballot_acceptor.as_ref().unwrap().seq_num {
+                    self.ballot_acceptor = Some(p1a.ballot); // acceptor adopts b
+                }
+                let p1b =
+                    P1b {
+                        scout_sequence_num: p1a.scout_sequence_num,
+                        ballot: self.ballot_acceptor.clone().expect("acceptor ballet should always be some"),
+                        accepted: self.accepted.clone(),
+                    };
+                out.send(from, GenericMsg::Promise(p1b))
             }
-            GenericMsg::Accept(accept) => {
-                // Receiver: Acceptor. Sender: Leader. (p2a)
+            GenericMsg::Accept(p2a) => {
+                // Receiver: Acceptor. Sender: Leader. (Received p2a)
                 // Leader proposes a command for a slot under `accept.ballot`.
                 // Reply with Accepted (p2b) if ballot >= our current promise.
-                eprintln!("[{}] Acceptor: Accept (p2a) from {}", self.address, from);
-                unimplemented!()
+                eprintln!("[{}] Acceptor: Received PValue (p2a) from {}", self.address, from);
+                    if p2a.pvalue.ballot.seq_num == self.ballot_acceptor.as_ref().unwrap().seq_num {
+                        self.accepted.insert(p2a.pvalue.clone()); // acceptor accepts pvalue
+                    }
+                    let p2b = P2b { 
+                        commander_sequence_num: p2a.commander_sequence_num,
+                        ballot: self.ballot_acceptor.clone().unwrap(),
+                        slot: p2a.pvalue.slot.clone(),
+                     };
+                    out.send(from, GenericMsg::Accepted(p2b));
             }
 
             // ---------------------------------------------------------------

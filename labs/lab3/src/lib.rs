@@ -47,8 +47,8 @@ pub use amo::{
 
 // Messages
 pub use messages::{
-    Accept, Accepted, Decide, GenericMsg, Heartbeat, HeartbeatReply, Msg, PaxosReply, PaxosRequest,
-    Prepare, Promise, Propose,
+    PValue, P2b, Decide, GenericMsg, Heartbeat, HeartbeatReply, Msg, PaxosReply, PaxosRequest,
+    P1a, P1b, Propose, Adopted, Preempted,
 };
 
 // Timers
