@@ -6,6 +6,7 @@ use std::hash::Hash;
 use checker::KvCommand;
 use framework::{Address, Command, Node, Out};
 use serde::{Deserialize, Serialize};
+use tracing::dispatcher::set_default;
 use tracing::{info, warn};
 
 use crate::amo::{GenericAMOApplication, GenericAMOCommand, PaxosApp};
@@ -13,8 +14,8 @@ use crate::ballot::{Ballot, INITIAL_BALLOT_NUM};
 use crate::kvstore::KVStore;
 use crate::messages::GenericMsg;
 use crate::timers::TimerMsg;
-use crate::{Adopted, Decide, PaxosReply, PaxosRequest, P1a, P1b, P2a, P2b, PValue, Preempted, Propose};
-use crate::{HeartbeatCheckTimer, PaxosCommand, HEARTBEAT_CHECK_MS, WINDOW};
+use crate::{Adopted, Decide, HEARTBEAT_MS, HeartbeatReply, P1a, P1b, P2a, P2b, PAXOS_RETRY_MS, PValue, PaxosReply, PaxosRequest, Preempted, Propose};
+use crate::{HeartbeatCheckTimer, PaxosCommand, Heartbeat, HEARTBEAT_CHECK_MS, WINDOW};
 
 // ---------------------------------------------------------------------------
 // PaxosLogSlotStatus — status of a log slot
@@ -109,7 +110,6 @@ pub struct GenericPaxosServer<A: PaxosApp> {
     pub wait_for_commander: BTreeMap<u64, BTreeSet<Address>>,
     pub commander_sequence_num: u64,
     */
-
     pub leaders: Vec<Address>, // Determine if we need this
     pub log: BTreeMap<u64, LogEntry<A::Command>>,
 }
@@ -551,7 +551,12 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Receiver: Leader. Sender: Server.
                 // Acknowledgement of our Heartbeat ping; confirms liveness.
                 info!("[{}] Leader: HeartbeatReply from {}", self.address, from);
-                unimplemented!()
+                if self.active {
+                    unimplemented!()
+                }
+                // - `Msg::HeartbeatReply(hr)`: Leader updates follower's
+                // `executed_through` for garbage collection.
+
             }
 
             // ---------------------------------------------------------------
@@ -597,8 +602,36 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Periodic liveness ping from the active leader.
                 // Reply with HeartbeatReply; detect failure via HeartbeatCheckTimer.
                 info!("[{}] Server: Heartbeat from {}", self.address, from);
-                unimplemented!()
+                if let Some(ballot) = self.ballot_leader.as_ref() {
+                    if heartbeat.ballot.seq_num >= ballot.seq_num {
+                        out.set_timer(
+                            TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer),
+                            crate::HEARTBEAT_CHECK_MS,
+                            crate::HEARTBEAT_CHECK_MS,
+                        );
+                        self.ballot_leader = Some(heartbeat.ballot.clone());
+                        self.slot_out = heartbeat.executed_through;
+                        for (slot, command) in heartbeat.log {
+                            if slot >= self.slot_out {
+                                self.log.insert(slot, LogEntry {
+                                    status: PaxosLogSlotStatus::Accepted,
+                                    ballot: Some(heartbeat.ballot.clone()),
+                                    command: Some(command.clone()),
+                                });
+                            }
+                        }
+                        out.send(from, GenericMsg::HeartbeatReply(HeartbeatReply {
+                            ballot: heartbeat.ballot.clone(),
+                            executed_through: self.slot_out - 1, // We can reply with slot_out-1 because the leader can infer that we have executed all slots up to slot_out-1, and the leader only needs to know the highest slot we've executed for garbage collection purposes.
+                        }));
+                    }
+                }
             }
+            //- `Msg::Heartbeat(hb)`: If `hb.ballot >= self.ballot`,
+            // accept leader. Reset `HeartbeatCheckTimer`.
+            // Update `executed_through` from `hb.executed_through` (garbage collect).
+            // Catch up on any log entries in `hb.log` that you don't have yet.
+            // Reply with `Msg::HeartbeatReply`.
 
             _ => {}
         }
@@ -609,15 +642,68 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             TimerMsg::HeartbeatCheckTimer(_) => {
                 // If we are not currently active leader, attempt (re-)election.
                 if !self.active {
-                    //self.spawn_scout(out);
+                    self.ballot_leader = Some(Ballot {
+                        seq_num: self.ballot_leader.as_ref().unwrap().seq_num + 1,
+                        address: self.address.clone(),
+                    });
+                    self.spawn_scout(out);
                 }
+                // - `HeartbeatCheckTimer`: If no heartbeat received since last check,
+                // increment ballot and broadcast `Msg::Prepare` (Phase 1). Reset timer.
+
             }
-            TimerMsg::HeartbeatTimer(_) => {}
-            TimerMsg::PaxosTimer(_) => {}
+            TimerMsg::HeartbeatTimer(_) => {
+                // If we are the active leader, send heartbeat to all servers.
+                if self.active {
+                    let heartbeat = GenericMsg::Heartbeat(crate::Heartbeat {
+                        ballot: self.ballot_leader.clone().unwrap(),
+                        executed_through: self.slot_out - 1, // We can send slot_out-1 because the followers can infer that we've executed all slots up to slot_out-1, and the followers only need to know the highest slot we've executed for garbage collection purposes.
+                        log: self.log.iter().filter_map(|(&slot, entry)| {
+                            if entry.status != PaxosLogSlotStatus::Empty && entry.command.is_some() {
+                                Some((slot, entry.command.clone().unwrap()))
+                            } else {
+                                None
+                            }
+                        }).collect(),
+                    });
+                    self.broadcast_other_servers(heartbeat, out);
+                    out.set_timer(TimerMsg::HeartbeatTimer(crate::HeartbeatTimer), HEARTBEAT_MS, HEARTBEAT_MS);
+                }
+                // - `HeartbeatTimer`: If leader, send `Msg::Heartbeat` to all servers.
+                // Reset timer.
+            }
+            TimerMsg::PaxosTimer(_) => {
+                let commanders: Vec<_> = self.commander_state.iter().map(|(&seq_num, state)| (seq_num, state.clone())).collect();
+                let scouts: Vec<_> = self.scout_state.iter().map(|(&seq_num, state)| (seq_num, state.clone())).collect();
+                for (scout_sequence_num, state) in scouts {
+                    let ballot = state.ballot.clone().unwrap();
+                    self.spawn_scout(out);
+                }
+                for (commander_sequence_num, state) in commanders {
+                    let ballot = state.pvalue.ballot.clone();
+                    let slot_num = state.pvalue.slot;
+                    let command = state.pvalue.command.clone();
+                    self.spawn_commander(&ballot, &slot_num, &command, out);
+                }
+                out.set_timer(TimerMsg::PaxosTimer(crate::PaxosTimer), PAXOS_RETRY_MS, PAXOS_RETRY_MS);
+                //- `PaxosTimer`: Retry any in-progress Phase 1 or Phase 2 operations.
+            }
             TimerMsg::ClientTimer(_) => {}
         }
     }
 }
+
+/*
+- `Msg::Heartbeat(hb)`: If `hb.ballot >= self.ballot`, accept leader. Reset `HeartbeatCheckTimer`. Update `executed_through` from `hb.executed_through` (garbage collect). Catch up on any log entries in `hb.log` that you don't have yet. Reply with `Msg::HeartbeatReply`.
+- `Msg::HeartbeatReply(hr)`: Leader updates follower's `executed_through` for garbage collection.
+
+**`on_timer`**:
+- `HeartbeatCheckTimer`: If no heartbeat received since last check, increment ballot and broadcast `Msg::Prepare` (Phase 1). Reset timer.
+- `HeartbeatTimer`: If leader, send `Msg::Heartbeat` to all servers. Reset timer.
+- `PaxosTimer`: Retry any in-progress Phase 1 or Phase 2 operations.
+- `ClientTimer` (if you add one for the server side): Retry pending client requests.
+*/
+
 
 /// Convenience alias for Lab 3 (KVStore).
 pub type PaxosServer = GenericPaxosServer<KVStore>;
