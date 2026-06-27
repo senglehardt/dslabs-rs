@@ -180,11 +180,13 @@ impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
 struct RegisteredNode {
     addr: Address,
     node: Box<dyn AnyNode>,
+    timer_heap: Option<TimerHeap>,
 }
 
 struct RunningThread {
     addr: Address,
     handle: JoinHandle<()>,
+    return_rx: mpsc::Receiver<(Box<dyn AnyNode>, TimerHeap)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +245,7 @@ impl RunState {
         self.registered.push(RegisteredNode {
             addr,
             node: Box::new(NodeRunner::new(node)),
+            timer_heap: None,
         });
     }
 
@@ -267,40 +270,42 @@ impl RunState {
 
         let nodes = std::mem::take(&mut self.registered);
 
-        // Phase 1: Register all inboxes so that init messages can be routed
-        // to any node (even those not yet initialized).
-        let mut prepared: Vec<(Address, Box<dyn AnyNode>, mpsc::Receiver<Delivery>)> = Vec::new();
+        let mut prepared: Vec<(Address, Box<dyn AnyNode>, mpsc::Receiver<Delivery>, Option<TimerHeap>)> = Vec::new();
         for registered in nodes {
             let rx = self.network.register(registered.addr.clone());
-            prepared.push((registered.addr, registered.node, rx));
+            prepared.push((registered.addr, registered.node, rx, registered.timer_heap));
         }
 
-        // Phase 2: Initialize each node sequentially on *this* thread so that
-        // init-produced messages are enqueued in deterministic order.
         let mut ready: Vec<(
             Address,
             Box<dyn AnyNode>,
             mpsc::Receiver<Delivery>,
             TimerHeap,
         )> = Vec::new();
-        for (addr, mut node, rx) in prepared {
-            let mut timer_heap = TimerHeap::new();
-            node.init_node(&self.network, &addr, &mut timer_heap);
+        for (addr, mut node, rx, saved_heap) in prepared {
+            let timer_heap = match saved_heap {
+                Some(heap) => heap,
+                None => {
+                    let mut heap = TimerHeap::new();
+                    node.init_node(&self.network, &addr, &mut heap);
+                    heap
+                }
+            };
             ready.push((addr, node, rx, timer_heap));
         }
 
-        // Phase 3: Spawn per-node threads with pre-initialized state.
         for (addr, node, rx, timer_heap) in ready {
             let net = self.network.clone();
             let thread_addr = addr.clone();
+            let (return_tx, return_rx) = mpsc::channel();
             let handle = thread::Builder::new()
                 .name(format!("node-{}", addr))
                 .spawn(move || {
-                    node_thread_loop_preinit(node, &net, &thread_addr, rx, timer_heap);
+                    node_thread_loop_preinit(node, &net, &thread_addr, rx, timer_heap, return_tx);
                 })
                 .expect("failed to spawn node thread");
 
-            self.threads.push(RunningThread { addr, handle });
+            self.threads.push(RunningThread { addr, handle, return_rx });
         }
     }
 
@@ -311,14 +316,20 @@ impl RunState {
         if !self.running {
             return;
         }
-        // Disconnect all inboxes — this will cause recv() to return Err
         self.network.clear();
 
-        // Join all threads
         let threads = std::mem::take(&mut self.threads);
         for t in threads {
+            let returned = t.return_rx.recv().ok();
             if let Err(e) = t.handle.join() {
                 log::error!("Node thread {:?} panicked: {:?}", t.addr, e);
+            }
+            if let Some((node, timer_heap)) = returned {
+                self.registered.push(RegisteredNode {
+                    addr: t.addr,
+                    node,
+                    timer_heap: Some(timer_heap),
+                });
             }
         }
         self.running = false;
@@ -367,13 +378,14 @@ impl RunState {
         let net = self.network.clone();
         let rx = net.register(addr.clone());
         let thread_addr = addr.clone();
+        let (return_tx, return_rx) = mpsc::channel();
         let handle = thread::Builder::new()
             .name(format!("node-{}", addr))
             .spawn(move || {
-                node_thread_loop(boxed.as_mut(), &net, &thread_addr, rx);
+                node_thread_loop(boxed.as_mut(), &net, &thread_addr, rx, return_tx);
             })
             .expect("failed to spawn node thread");
-        self.threads.push(RunningThread { addr, handle });
+        self.threads.push(RunningThread { addr, handle, return_rx });
     }
 }
 
@@ -402,12 +414,10 @@ fn node_thread_loop(
     net: &Network,
     addr: &Address,
     rx: mpsc::Receiver<Delivery>,
+    _return_tx: mpsc::Sender<(Box<dyn AnyNode>, TimerHeap)>,
 ) {
     let mut timer_heap = TimerHeap::new();
-
-    // Initialize the node
     node.init_node(net, addr, &mut timer_heap);
-
     event_loop(node, net, addr, rx, &mut timer_heap);
 }
 
@@ -419,8 +429,10 @@ fn node_thread_loop_preinit(
     addr: &Address,
     rx: mpsc::Receiver<Delivery>,
     mut timer_heap: TimerHeap,
+    return_tx: mpsc::Sender<(Box<dyn AnyNode>, TimerHeap)>,
 ) {
     event_loop(node.as_mut(), net, addr, rx, &mut timer_heap);
+    let _ = return_tx.send((node, timer_heap));
 }
 
 fn event_loop(

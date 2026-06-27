@@ -4,7 +4,7 @@ use framework::Address;
 use serde::{Deserialize, Serialize};
 
 // Constants
-pub const INITIAL_BALLOT_NUM: u64 = 1;
+pub const INITIAL_BALLOT_NUM: u64 = 0;
 
 /// A ballot number used for Paxos leader election and ordering.
 /// Ballots are compared first by `num`, then by `address` (lexicographic).

@@ -6,7 +6,6 @@ use std::hash::Hash;
 use checker::KvCommand;
 use framework::{Address, Command, Node, Out};
 use serde::{Deserialize, Serialize};
-use tracing::dispatcher::set_default;
 use tracing::{info, warn};
 
 use crate::amo::{GenericAMOApplication, GenericAMOCommand, PaxosApp};
@@ -15,7 +14,7 @@ use crate::kvstore::KVStore;
 use crate::messages::GenericMsg;
 use crate::timers::TimerMsg;
 use crate::{Adopted, Decide, HEARTBEAT_MS, HeartbeatReply, P1a, P1b, P2a, P2b, PAXOS_RETRY_MS, PValue, PaxosReply, PaxosRequest, Preempted, Propose};
-use crate::{HeartbeatCheckTimer, PaxosCommand, Heartbeat, HEARTBEAT_CHECK_MS, WINDOW};
+use crate::{HeartbeatCheckTimer, PaxosCommand, HEARTBEAT_CHECK_MS, WINDOW};
 
 // ---------------------------------------------------------------------------
 // PaxosLogSlotStatus — status of a log slot
@@ -96,22 +95,15 @@ pub struct GenericPaxosServer<A: PaxosApp> {
     // Scout state
     pub scout_sequence_num: u64,
     pub scout_state: BTreeMap<u64, ScoutState<A::Command>>, // scout_sequence_num -> scout state (leader, wait_for, pvalues)
-    /*
-    pub leader_scout: Option<Address>,
-    pub wait_for_scout: BTreeSet<Address>,
-    pub scout_pvalues: BTreeSet<PValue<A::Command>>, // Leader (scout)
-    */
 
     // Commander state
     pub commander_sequence_num: u64,
     pub commander_state: BTreeMap<u64, CommanderState<A::Command>>, // commander_sequence_num -> commander state (leader, wait_for)
-    /*
-    pub leader_commander: Option<Address>,
-    pub wait_for_commander: BTreeMap<u64, BTreeSet<Address>>,
-    pub commander_sequence_num: u64,
-    */
+
     pub leaders: Vec<Address>, // Determine if we need this
     pub log: BTreeMap<u64, LogEntry<A::Command>>,
+    pub followers_executed_through: BTreeMap<Address, u64>, // Track each follower's executed_through for GC
+    pub heartbeat_received: bool,
 }
 
 impl<A: PaxosApp> GenericPaxosServer<A> {
@@ -130,32 +122,25 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
             // Acceptor State
             accepted: BTreeSet::new(),
-            ballot_acceptor: Some(Ballot { seq_num: INITIAL_BALLOT_NUM, address: address.clone() }),
+            ballot_acceptor: Some(Ballot { seq_num: 0, address: address.clone() }),
 
             // Leader State
-            active: true,
+            active: false,
             leader_proposals: BTreeMap::new(),
             ballot_leader: Some(Ballot { seq_num: INITIAL_BALLOT_NUM, address: address.clone() }),
             
             // Scout State
             scout_sequence_num: 0,
             scout_state: BTreeMap::new(), // scout_sequence_num -> scout state (leader, wait_for, pvalues)
-            /*
-            leader_scout: None, // TODO: need this to be part of a scout thread instance
-            wait_for_scout: BTreeSet::new(),
-            scout_pvalues: BTreeSet::new(),
-            */
 
             // Commander State
             commander_sequence_num: 0,
             commander_state: BTreeMap::new(), // commander_sequence_num -> commander state (leader, wait_for)
-            /*
-            leader_commander: None, // TODO: need this to be part of a commander thread instance
-            wait_for_commander: BTreeMap::new(),
-            commander_sequence_num: 0,
-            */
+
             log: BTreeMap::new(),
             leaders: servers,
+            followers_executed_through: BTreeMap::new(),
+            heartbeat_received: false,
         }
     }
 
@@ -228,27 +213,21 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         }
     }
 
-    pub fn perform(&mut self, client: Address, seq_num: u64, command: A::Command, out: &mut Out<Self>) {
-        
-        // TODO: Fix missing loop here most likely (possibly for garbage collection)
-
-        // Per PMMC: if duplicate or reconfig, just advance slot_out.
-        let is_duplicate = self.decisions.iter().any(|(slot, decided_cmd)| {
+    pub fn perform(&mut self, amo_cmd: GenericAMOCommand<A::Command>, out: &mut Out<Self>) {
+        let is_duplicate = self.decisions.iter().any(|(slot, decided)| {
             *slot < self.slot_out
-                && client == decided_cmd.client
-                && seq_num == decided_cmd.seq_num
-                && command == decided_cmd.command
+                && decided.client == amo_cmd.client
+                && decided.seq_num == amo_cmd.seq_num
         });
 
-        if is_duplicate || command.reconfig_servers().is_some() {
+        if is_duplicate || amo_cmd.command.reconfig_servers().is_some() {
             self.slot_out += 1;
             return;
         }
 
-        let amo_command = GenericAMOCommand { client: client.clone(), command, seq_num };
-        let result = self.app.execute(amo_command);
+        let result = self.app.execute(amo_cmd.clone());
         self.slot_out += 1;
-        out.send(client, GenericMsg::PaxosReply(PaxosReply { result }));
+        out.send(amo_cmd.client, GenericMsg::PaxosReply(PaxosReply { result }));
     }
 
     pub fn broadcast_other_servers(&self, msg: GenericMsg<A::Command, A::Result>, out: &mut Out<Self>) {
@@ -397,9 +376,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         }
                     }
                     self.perform(
-                        decided_cmd.client,
-                        decided_cmd.seq_num,
-                        decided_cmd.command,
+                        decided_cmd,
                         out,
                     );
                 }
@@ -433,13 +410,12 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 }
             }
             GenericMsg::Adopted(adopted) => {
-                // Receiver: Leader. Sender: Scout.
-                // A quorum of acceptors adopted our ballot; we are now the leader.
-                // Phase 1 is complete; begin Phase 2 with the pmax information from the scout.
                 info!("[{}] Leader: Adopted (ballot {}) from {}", self.address, adopted.ballot.seq_num, from);
                 if let Some(ballot_leader) = self.ballot_leader.as_ref() {
-                    if ballot_leader.seq_num == adopted.ballot.seq_num {
-                        let mut max: HashMap<u64, u64> = HashMap::new(); // slot -> ballot number
+                    if *ballot_leader == adopted.ballot {
+                        self.scout_state.clear();
+
+                        let mut max: HashMap<u64, u64> = HashMap::new();
                         for pvalue in adopted.accepted {
                             let ballot_num = max.get(&pvalue.slot);
                             if ballot_num.is_none() || ballot_num.unwrap() < &pvalue.ballot.seq_num {
@@ -459,6 +435,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             );
                         }
                         self.active = true;
+                        out.set_timer(TimerMsg::HeartbeatTimer(crate::HeartbeatTimer), HEARTBEAT_MS, HEARTBEAT_MS);
+                        out.set_timer(TimerMsg::PaxosTimer(crate::PaxosTimer), PAXOS_RETRY_MS, PAXOS_RETRY_MS);
                     }
                 }
             }
@@ -484,7 +462,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // so we can compute pmax before starting Phase 2.
                 info!("[{}] Leader: Promise (p1b) from {}", self.address, from);
                 if let Some(ballot_leader) = self.ballot_leader.as_ref() {
-                    if ballot_leader.seq_num == p1b.ballot.seq_num
+                    if *ballot_leader == p1b.ballot
                         && self
                             .scout_state
                             .get(&p1b.scout_sequence_num)
@@ -523,40 +501,40 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             }
             // Commander
             GenericMsg::Accepted(p2b) => {
-                // Receiver: Leader. Sender: Acceptor. (Received p2b)
-                // Response to our Accept (p2a). Once a quorum reply,
-                // the slot is chosen and we broadcast Decide.
                 info!("[{}] Leader: Accepted (p2b) from {}", self.address, from);
-                let state 
-                    = self.commander_state.get_mut(&p2b.commander_sequence_num).unwrap();
-                // TODO: check if this comparison makes sense
-                if state.pvalue.ballot.seq_num == p2b.ballot.seq_num
-                    && state.wait_for.contains(&from)
-                {
-                    state.wait_for.remove(&from);
-                    if (state.wait_for.len() as f64) < (self.servers.len() as f64) / 2.0 {
-                        for r in self.servers.clone() {
-                            out.send(
-                                r,
-                                GenericMsg::Decide(Decide {
-                                    slot: state.pvalue.slot,
-                                    command: state.pvalue.command.clone(),
-                                }),
-                            );
+                if let Some(state) = self.commander_state.get_mut(&p2b.commander_sequence_num) {
+                    if state.pvalue.ballot.seq_num == p2b.ballot.seq_num
+                        && state.wait_for.contains(&from)
+                    {
+                        state.wait_for.remove(&from);
+                        if (state.wait_for.len() as f64) < (self.servers.len() as f64) / 2.0 {
+                            let decide = GenericMsg::Decide(Decide {
+                                slot: state.pvalue.slot,
+                                command: state.pvalue.command.clone(),
+                            });
+                            self.commander_state.remove(&p2b.commander_sequence_num);
+                            for r in self.servers.clone() {
+                                out.send(r, decide.clone());
+                            }
                         }
                     }
                 }
             }
-            GenericMsg::HeartbeatReply(heartbeat_reply) => {
+            GenericMsg::HeartbeatReply(_heartbeat_reply) => {
                 // Receiver: Leader. Sender: Server.
                 // Acknowledgement of our Heartbeat ping; confirms liveness.
-                info!("[{}] Leader: HeartbeatReply from {}", self.address, from);
+                info!("[{}] Leader: HeartbeatReply from {} (executed_through: {})", self.address, from, _heartbeat_reply.executed_through);
                 if self.active {
-                    unimplemented!()
+                    // Check if the heartbeat reply is for our current ballot
+                    if let Some(ballot) = &self.ballot_leader {
+                        if _heartbeat_reply.ballot == *ballot {
+                            // Track this follower's executed_through for garbage collection
+                            self.followers_executed_through.insert(from.clone(), _heartbeat_reply.executed_through);
+                        }
+                    }
                 }
-                // - `Msg::HeartbeatReply(hr)`: Leader updates follower's
-                // `executed_through` for garbage collection.
-
+                /* The leader can now use followers_executed_through to compute
+                the minimum executed slot across all followers, which is the watermark for garbage collection */
             }
 
             // ---------------------------------------------------------------
@@ -583,15 +561,15 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Leader proposes a command for a slot under `accept.ballot`.
                 // Reply with Accepted (p2b) if ballot >= our current promise.
                 info!("[{}] Acceptor: Received PValue (p2a) from {}", self.address, from);
-                    if p2a.pvalue.ballot.seq_num == self.ballot_acceptor.as_ref().unwrap().seq_num {
+                    if p2a.pvalue.ballot.seq_num >= self.ballot_acceptor.as_ref().unwrap().seq_num {
                         self.accepted.insert(p2a.pvalue.clone()); // acceptor accepts pvalue
+                        let p2b = P2b { 
+                            commander_sequence_num: p2a.commander_sequence_num,
+                            ballot: self.ballot_acceptor.clone().unwrap(),
+                            slot: p2a.pvalue.slot.clone(),
+                        };
+                        out.send(from, GenericMsg::Accepted(p2b));
                     }
-                    let p2b = P2b { 
-                        commander_sequence_num: p2a.commander_sequence_num,
-                        ballot: self.ballot_acceptor.clone().unwrap(),
-                        slot: p2a.pvalue.slot.clone(),
-                     };
-                    out.send(from, GenericMsg::Accepted(p2b));
             }
 
             // ---------------------------------------------------------------
@@ -604,13 +582,11 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 info!("[{}] Server: Heartbeat from {}", self.address, from);
                 if let Some(ballot) = self.ballot_leader.as_ref() {
                     if heartbeat.ballot.seq_num >= ballot.seq_num {
-                        out.set_timer(
-                            TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer),
-                            crate::HEARTBEAT_CHECK_MS,
-                            crate::HEARTBEAT_CHECK_MS,
-                        );
                         self.ballot_leader = Some(heartbeat.ballot.clone());
-                        self.slot_out = heartbeat.executed_through;
+                        // Sync our executed_through with the leader's
+                        // If the leader has executed through slot N, next to execute is N+1
+                        let leader_next_slot = heartbeat.executed_through.saturating_add(1);
+                        self.slot_out = self.slot_out.max(leader_next_slot);
                         for (slot, command) in heartbeat.log {
                             if slot >= self.slot_out {
                                 self.log.insert(slot, LogEntry {
@@ -622,8 +598,14 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         }
                         out.send(from, GenericMsg::HeartbeatReply(HeartbeatReply {
                             ballot: heartbeat.ballot.clone(),
-                            executed_through: self.slot_out - 1, // We can reply with slot_out-1 because the leader can infer that we have executed all slots up to slot_out-1, and the leader only needs to know the highest slot we've executed for garbage collection purposes.
+                            executed_through: self.slot_out.saturating_sub(1),
                         }));
+                        self.heartbeat_received = true;
+                        out.set_timer(
+                            TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer),
+                            crate::HEARTBEAT_CHECK_MS,
+                            crate::HEARTBEAT_CHECK_MS,
+                        );
                     }
                 }
             }
@@ -640,24 +622,23 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
     fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
         match timer {
             TimerMsg::HeartbeatCheckTimer(_) => {
-                // If we are not currently active leader, attempt (re-)election.
-                if !self.active {
+                if self.active {
+                } else if self.heartbeat_received {
+                    self.heartbeat_received = false;
+                } else {
                     self.ballot_leader = Some(Ballot {
                         seq_num: self.ballot_leader.as_ref().unwrap().seq_num + 1,
                         address: self.address.clone(),
                     });
                     self.spawn_scout(out);
                 }
-                // - `HeartbeatCheckTimer`: If no heartbeat received since last check,
-                // increment ballot and broadcast `Msg::Prepare` (Phase 1). Reset timer.
-
             }
             TimerMsg::HeartbeatTimer(_) => {
                 // If we are the active leader, send heartbeat to all servers.
                 if self.active {
                     let heartbeat = GenericMsg::Heartbeat(crate::Heartbeat {
                         ballot: self.ballot_leader.clone().unwrap(),
-                        executed_through: self.slot_out - 1, // We can send slot_out-1 because the followers can infer that we've executed all slots up to slot_out-1, and the followers only need to know the highest slot we've executed for garbage collection purposes.
+                        executed_through: self.slot_out.saturating_sub(1), // We can send slot_out-1 because the followers can infer that we've executed all slots up to slot_out-1, and the followers only need to know the highest slot we've executed for garbage collection purposes.
                         log: self.log.iter().filter_map(|(&slot, entry)| {
                             if entry.status != PaxosLogSlotStatus::Empty && entry.command.is_some() {
                                 Some((slot, entry.command.clone().unwrap()))
@@ -673,20 +654,27 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Reset timer.
             }
             TimerMsg::PaxosTimer(_) => {
-                let commanders: Vec<_> = self.commander_state.iter().map(|(&seq_num, state)| (seq_num, state.clone())).collect();
-                let scouts: Vec<_> = self.scout_state.iter().map(|(&seq_num, state)| (seq_num, state.clone())).collect();
-                for (scout_sequence_num, state) in scouts {
-                    let ballot = state.ballot.clone().unwrap();
-                    self.spawn_scout(out);
+                let scouts: Vec<_> = self.scout_state
+                    .iter()
+                    .map(|(&seq_num, state)| (seq_num, state.ballot.clone().unwrap()))
+                    .collect();
+                for (seq_num, ballot) in scouts {
+                    let p1a = P1a { scout_sequence_num: seq_num, ballot };
+                    for server in self.servers.clone() {
+                        out.send(server, GenericMsg::Prepare(p1a.clone()));
+                    }
                 }
-                for (commander_sequence_num, state) in commanders {
-                    let ballot = state.pvalue.ballot.clone();
-                    let slot_num = state.pvalue.slot;
-                    let command = state.pvalue.command.clone();
-                    self.spawn_commander(&ballot, &slot_num, &command, out);
+
+                let commanders: Vec<_> = self.commander_state
+                    .iter()
+                    .map(|(&seq_num, state)| (seq_num, state.pvalue.clone()))
+                    .collect();
+                for (seq_num, pvalue) in commanders {
+                    let p2a = P2a { commander_sequence_num: seq_num, pvalue };
+                    for server in self.servers.clone() {
+                        out.send(server, GenericMsg::Accept(p2a.clone()));
+                    }
                 }
-                out.set_timer(TimerMsg::PaxosTimer(crate::PaxosTimer), PAXOS_RETRY_MS, PAXOS_RETRY_MS);
-                //- `PaxosTimer`: Retry any in-progress Phase 1 or Phase 2 operations.
             }
             TimerMsg::ClientTimer(_) => {}
         }
