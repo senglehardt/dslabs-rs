@@ -56,11 +56,12 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
         }
     }
 
-    fn on_timer(&mut self, _timer: TimerMsg, out: &mut Out<Self>) {
-        // todo!()
-        if let Some(pending) = &self.pending {
-            if self.servers.len() > 0 {
-                // Can't send if no servers known
+    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+        if let TimerMsg::ClientTimer(client_timer) = timer
+            && let Some(pending) = &self.pending
+            && pending.seq_num == client_timer.seq_num
+        {
+            if !self.servers.is_empty() {
                 out.broadcast(
                     self.servers.clone(),
                     GenericMsg::PaxosRequest(PaxosRequest {
@@ -69,7 +70,9 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
                 );
             }
             out.set_timer(
-                TimerMsg::ClientTimer(ClientTimer),
+                TimerMsg::ClientTimer(ClientTimer {
+                    seq_num: pending.seq_num,
+                }),
                 crate::CLIENT_RETRY_MS,
                 crate::CLIENT_RETRY_MS,
             );
@@ -103,7 +106,9 @@ impl Client for PaxosClient {
             );
         }
         out.set_timer(
-            TimerMsg::ClientTimer(ClientTimer),
+            TimerMsg::ClientTimer(ClientTimer {
+                seq_num: self.seq_num,
+            }),
             CLIENT_RETRY_MS,
             CLIENT_RETRY_MS,
         );

@@ -7,17 +7,70 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use framework::{Address, Node, Out};
+use rand::Rng;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 use serde_json;
 
 use crate::network::{Delivery, Network};
 
 // Type alias for the timer heap to avoid complex type annotations
 type TimerHeap = BinaryHeap<Reverse<(Instant, String, u64, u64)>>;
+
+/// Derive a reproducible per-node RNG seed from the run seed and the node address.
+///
+/// Mixing the address in means every node gets an INDEPENDENT timer-jitter stream
+/// (so they don't all fire in lockstep), while a fixed run seed still makes the whole
+/// execution reproducible. The Java framework draws timer delays uniformly at random
+/// in `[min, max]`; replacing the old deterministic midpoint with this matches that
+/// behaviour and lets randomized backoff / election timing actually work in the live runner.
+fn node_seed(run_seed: u64, addr: &Address) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    run_seed.hash(&mut hasher);
+    addr.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Pick a timer firing delay uniformly at random in `[min_ms, max_ms]`.
+///
+/// Matches the Java DSLabs `set(timer, min, max)` contract ("chosen uniformly at
+/// random"). When `min == max` there is nothing to randomize.
+fn pick_delay(rng: &mut StdRng, min_ms: u64, max_ms: u64) -> u64 {
+    if max_ms > min_ms {
+        rng.gen_range(min_ms..=max_ms)
+    } else {
+        min_ms
+    }
+}
+
+/// Resolve the run seed for timer jitter.
+///
+/// If the `DSLABS_SEED` environment variable is set to a valid `u64`, that seed is
+/// used (reproducible run). Otherwise a fresh seed is generated and logged at INFO so
+/// a flaky failure can be reproduced by re-running with `DSLABS_SEED=<logged value>`.
+fn resolve_seed() -> u64 {
+    if let Ok(s) = std::env::var("DSLABS_SEED") {
+        if let Ok(seed) = s.parse::<u64>() {
+            log::info!("RunState timer seed (from DSLABS_SEED): {}", seed);
+            return seed;
+        }
+    }
+    // Non-deterministic fresh seed derived from the wall clock; logged for reproduction.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    log::info!("RunState timer seed (random; set DSLABS_SEED={} to reproduce): {}", seed, seed);
+    seed
+}
 // ---------------------------------------------------------------------------
 // AnyNode trait — type-erased node interface
 // ---------------------------------------------------------------------------
@@ -48,11 +101,15 @@ pub trait AnyNode: Send {
 /// deserialization of the JSON payloads in [`Delivery`].
 struct NodeRunner<N: Node> {
     node: N,
+    rng: StdRng,
 }
 
 impl<N: Node> NodeRunner<N> {
-    fn new(node: N) -> Self {
-        NodeRunner { node }
+    fn new(node: N, seed: u64) -> Self {
+        NodeRunner {
+            node,
+            rng: StdRng::seed_from_u64(seed),
+        }
     }
 
     /// Drain all outputs from `out` and route them through the network.
@@ -75,13 +132,8 @@ impl<N: Node> NodeRunner<N> {
             let timer_json =
                 serde_json::to_string(&timer_env.timer).expect("failed to serialize timer");
             if let Some(heap) = timer_heap.as_deref_mut() {
-                // Pick a random delay in [min_ms, max_ms]
-                let delay_ms = if timer_env.max_ms > timer_env.min_ms {
-                    // Simple deterministic midpoint for now (no rand dependency)
-                    (timer_env.min_ms + timer_env.max_ms) / 2
-                } else {
-                    timer_env.min_ms
-                };
+                // Pick a firing delay uniformly at random in [min_ms, max_ms] (seeded RNG).
+                let delay_ms = pick_delay(&mut self.rng, timer_env.min_ms, timer_env.max_ms);
                 let deadline = Instant::now() + Duration::from_millis(delay_ms);
                 heap.push(Reverse((
                     deadline,
@@ -120,11 +172,7 @@ impl<N: Node> NodeRunner<N> {
                     let timer_json =
                         serde_json::to_string(&timer_env.timer).expect("failed to serialize timer");
                     if let Some(heap) = timer_heap.as_deref_mut() {
-                        let delay_ms = if timer_env.max_ms > timer_env.min_ms {
-                            (timer_env.min_ms + timer_env.max_ms) / 2
-                        } else {
-                            timer_env.min_ms
-                        };
+                        let delay_ms = pick_delay(&mut self.rng, timer_env.min_ms, timer_env.max_ms);
                         let deadline = Instant::now() + Duration::from_millis(delay_ms);
                         heap.push(Reverse((
                             deadline,
@@ -187,6 +235,7 @@ struct RunningThread {
     addr: Address,
     handle: JoinHandle<()>,
     return_rx: mpsc::Receiver<(Box<dyn AnyNode>, TimerHeap)>,
+    shutdown: Arc<AtomicBool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +255,7 @@ pub struct RunState {
     registered: Vec<RegisteredNode>,
     threads: Vec<RunningThread>,
     running: bool,
+    seed: u64,
 }
 
 impl RunState {
@@ -216,6 +266,7 @@ impl RunState {
             registered: Vec::new(),
             threads: Vec::new(),
             running: false,
+            seed: resolve_seed(),
         }
     }
 
@@ -226,6 +277,7 @@ impl RunState {
             registered: Vec::new(),
             threads: Vec::new(),
             running: false,
+            seed: resolve_seed(),
         }
     }
 
@@ -242,9 +294,10 @@ impl RunState {
     /// Panics if already running.
     pub fn add_node<N: Node + Send + 'static>(&mut self, addr: Address, node: N) {
         assert!(!self.running, "Cannot add nodes while running");
+        let seed = node_seed(self.seed, &addr);
         self.registered.push(RegisteredNode {
             addr,
-            node: Box::new(NodeRunner::new(node)),
+            node: Box::new(NodeRunner::new(node, seed)),
             timer_heap: None,
         });
     }
@@ -298,14 +351,16 @@ impl RunState {
             let net = self.network.clone();
             let thread_addr = addr.clone();
             let (return_tx, return_rx) = mpsc::channel();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_thread = Arc::clone(&shutdown);
             let handle = thread::Builder::new()
                 .name(format!("node-{}", addr))
                 .spawn(move || {
-                    node_thread_loop_preinit(node, &net, &thread_addr, rx, timer_heap, return_tx);
+                    node_thread_loop_preinit(node, &net, &thread_addr, rx, timer_heap, return_tx, shutdown_thread);
                 })
                 .expect("failed to spawn node thread");
 
-            self.threads.push(RunningThread { addr, handle, return_rx });
+            self.threads.push(RunningThread { addr, handle, return_rx, shutdown });
         }
     }
 
@@ -316,19 +371,38 @@ impl RunState {
         if !self.running {
             return;
         }
+        let threads = std::mem::take(&mut self.threads);
+        for t in &threads {
+            t.shutdown.store(true, Ordering::SeqCst);
+        }
         self.network.clear();
 
-        let threads = std::mem::take(&mut self.threads);
         for t in threads {
             let returned = t.return_rx.recv().ok();
             if let Err(e) = t.handle.join() {
                 log::error!("Node thread {:?} panicked: {:?}", t.addr, e);
             }
             if let Some((node, timer_heap)) = returned {
+                // Advance any timer whose deadline has already passed so it fires
+                // at the correct delay after resume rather than immediately. This
+                // prevents stale timers (e.g. HeartbeatCheckTimer) from firing the
+                // instant the next start() runs and corrupting ballot state.
+                let now = Instant::now();
+                let refreshed = timer_heap
+                    .into_iter()
+                    .map(|Reverse((deadline, json, min_ms, max_ms))| {
+                        let new_deadline = if deadline <= now {
+                            now + Duration::from_millis(min_ms)
+                        } else {
+                            deadline
+                        };
+                        Reverse((new_deadline, json, min_ms, max_ms))
+                    })
+                    .collect();
                 self.registered.push(RegisteredNode {
                     addr: t.addr,
                     node,
-                    timer_heap: Some(timer_heap),
+                    timer_heap: Some(refreshed),
                 });
             }
         }
@@ -374,18 +448,21 @@ impl RunState {
             self.running,
             "Use add_node() before start() when not running"
         );
-        let mut boxed: Box<dyn AnyNode> = Box::new(NodeRunner::new(node));
+        let seed = node_seed(self.seed, &addr);
+        let mut boxed: Box<dyn AnyNode> = Box::new(NodeRunner::new(node, seed));
         let net = self.network.clone();
         let rx = net.register(addr.clone());
         let thread_addr = addr.clone();
         let (return_tx, return_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
         let handle = thread::Builder::new()
             .name(format!("node-{}", addr))
             .spawn(move || {
-                node_thread_loop(boxed.as_mut(), &net, &thread_addr, rx, return_tx);
+                node_thread_loop(boxed.as_mut(), &net, &thread_addr, rx, return_tx, shutdown_thread);
             })
             .expect("failed to spawn node thread");
-        self.threads.push(RunningThread { addr, handle, return_rx });
+        self.threads.push(RunningThread { addr, handle, return_rx, shutdown });
     }
 }
 
@@ -415,10 +492,11 @@ fn node_thread_loop(
     addr: &Address,
     rx: mpsc::Receiver<Delivery>,
     _return_tx: mpsc::Sender<(Box<dyn AnyNode>, TimerHeap)>,
+    shutdown: Arc<AtomicBool>,
 ) {
     let mut timer_heap = TimerHeap::new();
     node.init_node(net, addr, &mut timer_heap);
-    event_loop(node, net, addr, rx, &mut timer_heap);
+    event_loop(node, net, addr, rx, &mut timer_heap, &shutdown);
 }
 
 /// Variant of the node thread loop for nodes that were already initialized on
@@ -430,8 +508,9 @@ fn node_thread_loop_preinit(
     rx: mpsc::Receiver<Delivery>,
     mut timer_heap: TimerHeap,
     return_tx: mpsc::Sender<(Box<dyn AnyNode>, TimerHeap)>,
+    shutdown: Arc<AtomicBool>,
 ) {
-    event_loop(node.as_mut(), net, addr, rx, &mut timer_heap);
+    event_loop(node.as_mut(), net, addr, rx, &mut timer_heap, &shutdown);
     let _ = return_tx.send((node, timer_heap));
 }
 
@@ -441,24 +520,38 @@ fn event_loop(
     addr: &Address,
     rx: mpsc::Receiver<Delivery>,
     timer_heap: &mut TimerHeap,
+    shutdown: &AtomicBool,
 ) {
     loop {
-        while let Some(Reverse((deadline, _, _, _))) = timer_heap.peek() {
-            if *deadline > Instant::now() {
-                break;
+        match rx.try_recv() {
+            Ok(delivery) => {
+                node.run_one(delivery, net, addr, timer_heap);
+                continue;
             }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
 
-            let Reverse((_, timer_json, min_ms, max_ms)) = timer_heap.pop().unwrap();
-            node.run_one(
-                Delivery::Timer {
-                    timer_json,
-                    min_ms,
-                    max_ms,
-                },
-                net,
-                addr,
-                timer_heap,
-            );
+        if !shutdown.load(Ordering::SeqCst) {
+            // Check shutdown before each individual timer fire, not just once before
+            // the loop. A single loop iteration can process many expired timers; if
+            // stop() sets the flag mid-loop the remaining timers must not fire because
+            // their handlers mutate node state (e.g. ballot_leader++) that persists
+            // into the next start() and breaks Paxos ballot ordering.
+            while !shutdown.load(Ordering::SeqCst) {
+                match timer_heap.peek() {
+                    Some(Reverse((deadline, _, _, _))) if *deadline > Instant::now() => break,
+                    None => break,
+                    _ => {}
+                }
+                let Reverse((_, timer_json, min_ms, max_ms)) = timer_heap.pop().unwrap();
+                node.run_one(
+                    Delivery::Timer { timer_json, min_ms, max_ms },
+                    net,
+                    addr,
+                    timer_heap,
+                );
+            }
         }
 
         let recv_timeout = timer_heap
@@ -470,20 +563,12 @@ fn event_loop(
             })
             .unwrap_or(Duration::from_millis(10));
 
-        // Block on receiving the next delivery.
-        // When the network is cleared (stop), this returns Err and the thread exits.
         match rx.recv_timeout(recv_timeout) {
             Ok(delivery) => {
                 node.run_one(delivery, net, addr, timer_heap);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // No message — continue loop so due timers can be processed.
-                continue;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // Network shut down — exit thread
-                break;
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }

@@ -361,6 +361,7 @@ dependencies = [
  "crossbeam",
  "framework",
  "log",
+ "rand",
  "serde",
  "serde_json",
 ]
