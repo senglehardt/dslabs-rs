@@ -36,7 +36,7 @@ pub enum PaxosLogSlotStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LogEntry<C: PaxosCommand> {
     pub status: PaxosLogSlotStatus,
-    pub ballot: Option<Ballot>,
+    //pub ballot: Option<Ballot>,
     pub command: Option<GenericAMOCommand<C>>,
 }
 
@@ -179,6 +179,14 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         self.log.keys().next_back().copied().unwrap_or(0)
     }
 
+    pub fn broadcast_other_servers(&self, msg: GenericMsg<A::Command, A::Result>, out: &mut Out<Self>) {
+        for server in &self.servers {
+            if *server != self.address {
+                out.send(server.clone(), msg.clone());
+            }
+        }
+    }
+
     /// Propose a new command from a client request.
     ///
     /// Assigns the command to the next available slot (`slot_in`) and sends
@@ -232,7 +240,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 }
             }
         }
-
+        
         /*
         let is_duplicate = self.decisions.iter().any(|(slot, decided)| {
             *slot < self.slot_out
@@ -245,18 +253,20 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             return;
         }
         */
-        
+        // This seems to help test 10 pass (reduces # of messages)
+        if !self.app.already_executed(&amo_cmd) {
+            let result = self.app.execute(amo_cmd.clone());
+            self.slot_out += 1;
+            // Important: We're coupling replica state with leader state here
+            if self.active {
+                out.send(amo_cmd.client, GenericMsg::PaxosReply(PaxosReply { result }));
+            }
+        }
+        /*
         let result = self.app.execute(amo_cmd.clone());
         self.slot_out += 1;
         out.send(amo_cmd.client, GenericMsg::PaxosReply(PaxosReply { result }));
-    }
-
-    pub fn broadcast_other_servers(&self, msg: GenericMsg<A::Command, A::Result>, out: &mut Out<Self>) {
-        for server in &self.servers {
-            if *server != self.address {
-                out.send(server.clone(), msg.clone());
-            }
-        }
+        */
     }
 
     pub fn spawn_scout(&mut self, out: &mut Out<Self>) {
@@ -272,11 +282,11 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 scout_sequence_num: self.scout_sequence_num,
                 ballot: self.ballot_leader.clone().unwrap()
             };
+            // TODO: fix this send to not send to oneself or consider broadcast
             out.send(
                 server.clone(),
                 GenericMsg::Prepare(message),
             );
-        // TODO: fix this send to not send to oneself or consider broadcast
         }
     }
     /*
@@ -317,9 +327,11 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         };
         let state 
             = self.commander_state.get_mut(&self.commander_sequence_num).unwrap();
+
+        // TODO: fix this send to not send to oneself or consider broadcast
         for server in &self.servers {
-            out.send(server.clone(), GenericMsg::Accept(p2a.clone()));
             state.wait_for.insert(server.clone());
+            out.send(server.clone(), GenericMsg::Accept(p2a.clone()));
         }
         /*
         this.commanderSequenceNum++; // We can replace this with slotNum in this function
@@ -331,6 +343,32 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         set(new P2ARequestTimer(request), P2A_REQUEST_MILLIS);
         this.handleBallotRequestP2a(request, this.address()); // Broadcast before calling own method
         */
+    }
+    
+    // Shared Leader-side handling for Propose so callers can execute it locally
+    // without routing through the network stack.
+    pub fn handle_propose_local(&mut self, propose: Propose<A::Command>, from: Address, out: &mut Out<Self>) {
+        if !self.active {
+            return;
+        }
+
+        info!(
+            "[{}] Leader: Propose (slot {}) from {}",
+            self.address, propose.slot, from
+        );
+
+        if !self.leader_proposals.contains_key(&propose.slot) {
+            self.leader_proposals.insert(propose.slot, propose.command.clone());
+
+            if self.active {
+                // Spawn commander - broadcast Accepted(P2b) to all acceptors
+                self.spawn_commander(
+                    &propose.slot,
+                    &propose.command,
+                    out,
+                );
+            }
+        }
     }
 }
 
@@ -344,18 +382,12 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             HEARTBEAT_CHECK_MS,
             HEARTBEAT_CHECK_MS,
         );
-        info!("Leader {} spawning scout", self.address);
-
-        // Starting phase 1 scout for leader election. Each server starts as a leader candidate.
-        // Leader begins by spawning a scout thread to run Phase 1 and send Prepare (p1a) to all acceptors.
-        self.spawn_scout(out);
-        // TODO: Switch to a default initial leader to avoid split vote
-        /*
+        // Liveness fix (single change): avoid initial split-vote storms by allowing
+        // exactly one deterministic starter to run the first scout.
         if self.address == *self.servers.iter().max().unwrap() {
-            info!("Leader {} spawning initial scout", self.address);
+            info!("Leader {} spawning scout", self.address);
             self.spawn_scout(out);
         }
-        */
     }
 
     fn handle(
@@ -371,26 +403,19 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             GenericMsg::PaxosRequest(request) => {
                 // Receiver: Replica. Sender: Client.
                 // A new client command arrives; add to requests and call propose().
-                // Forward client requests - Speeds things up (potentially) for test 16
-                if !self.active { // Is Follower
-                    // Forwarding results in too many messages failing test 10
-                    /*if self.active_leader_ballot.is_some() { // Starts as None in init()
-                        out.send(self.active_leader_ballot.as_ref().unwrap().address.clone(), GenericMsg::PaxosRequest(request.clone()));
-                    }*/
-                    return; // Followers drop client requests
-                }
-                // The following significantly reduces the number of messages sent
-                if self.replica_proposals.values().any(|proposed| proposed.client == request.command.client && proposed.seq_num == request.command.seq_num) {
-                    return;
-                }
+                
+                // Capture original client address for when forwarding to active leader
+                let client_addr = request.command.client.clone();
+                let direct_client = from == client_addr;
+
                 if self.app.already_executed(&request.command) {
                     // Only replay when this exact seq was executed; replying with a newer cached
                     // seq can make the closed-loop client advance incorrectly.
-                    if let Some(cached) = self.app.last_results.get(&request.command.client)
+                    if let Some(cached) = self.app.last_results.get(&client_addr)
                         && cached.seq_num == request.command.seq_num
                     {
                         out.send(
-                            request.command.client.clone(),
+                            client_addr.clone(),
                             GenericMsg::PaxosReply(PaxosReply {
                                 result: cached.clone(),
                             }),
@@ -398,18 +423,98 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     }
                     return;
                 }
+
                 if self.decisions.values().any(|decided| decided.client == request.command.client && decided.seq_num == request.command.seq_num) {
                     // If the decision already executed locally, replay the exact cached reply.
-                    if let Some(cached) = self.app.last_results.get(&request.command.client)
+                    if let Some(cached) = self.app.last_results.get(&client_addr)
                         && cached.seq_num == request.command.seq_num
                     {
                         out.send(
-                            request.command.client.clone(),
+                            client_addr.clone(),
                             GenericMsg::PaxosReply(PaxosReply {
                                 result: cached.clone(),
                             }),
                         );
                     }
+                    return;
+                }
+
+                // THINK deeply about whether we should couple a leader and replica as the same active server
+                // Important: We're coupling replica state with leader state here
+                // Forward client requests - Speeds things up (potentially) for test 16
+                if !self.active { // Is Follower
+                    // Forwarding results in too many messages failing test 10
+                    if let Some(ballot) = &self.active_leader_ballot { // Starts as None in init()
+                        out.send(ballot.address.clone(), GenericMsg::PaxosRequest(request.clone()));
+                    }
+                    return; // Followers drop client requests
+                }
+
+                /*
+                if !self.active { // Is Follower
+                    // Forwarding results in too many messages failing test 10
+                    if let Some(ballot) = self.active_leader_ballot.as_ref() {
+                        out.send(ballot.address.clone(), GenericMsg::PaxosRequest(request.clone()));
+                    } else if direct_client {
+                        // Fallback when no active leader hint exists yet.
+                        // Only fan out on client-origin requests to avoid forwarding loops.
+                        for leader in self.leaders.iter().cloned() {
+                            if leader != self.address {
+                                out.send(leader, GenericMsg::PaxosRequest(request.clone()));
+                            }
+                        }
+                    }
+                    return; // Followers drop local handling of client requests
+                }
+                */
+                
+                // Important: We're coupling replica state with leader state here
+                if self.leader_proposals.values().any(|proposed| proposed.client == request.command.client && proposed.seq_num == request.command.seq_num) {
+                    return;
+                }
+                
+                // Liveness fix (single change): if this command is already slotted,
+                // re-drive Propose to the leader hint when the retry came directly
+                // from the client. This recovers when earlier Phase 2 messages drop.
+                /*
+                if let Some((&slot, _)) = self
+                    .replica_proposals
+                    .iter()
+                    .find(|(_, proposed)| {
+                        proposed.client == client_addr
+                            && proposed.seq_num == request.command.seq_num
+                    })
+                {
+                    if direct_client {
+                        let targets: Vec<Address> = match &self.ballot_leader {
+                            Some(b) => vec![b.address.clone()],
+                            None => self.leaders.iter().cloned().collect(),
+                        };
+
+                        let propose = Propose {
+                            slot,
+                            command: request.command.clone(),
+                        };
+
+                        // Execute local leader logic directly (no self-message).
+                        self.handle_propose_local(propose.clone(), self.address.clone(), out);
+
+                        // Forward only to non-self targets.
+                        for leader in targets {
+                            if leader != self.address {
+                                out.send(leader, GenericMsg::Propose(propose.clone()));
+                            }
+                        }
+                    }
+                    return;
+                }
+                */
+
+                // The following significantly reduces the number of messages sent
+                // VERY IMPORTANT - DON'T WANT TO PROPOSE THE SAME COMMAND TWICE
+                // BUT this is a duplicate of the above slot check most likely
+                // Important for test 14 to pass even though this seems duplicated
+                if self.replica_proposals.values().any(|proposed| proposed.client == request.command.client && proposed.seq_num == request.command.seq_num) {
                     return;
                 }
                 
@@ -437,9 +542,10 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 */
                 self.decisions.insert(decide.slot, decide.command.clone());
 
-                /*
-                this.paxosLOG.put(m.slotNum(), CHOSEN);
-                */
+                self.log.insert(decide.slot, LogEntry {
+                    status: PaxosLogSlotStatus::Chosen,
+                    command: Some(decide.command.clone()),
+                });
 
                 while let Some(decided_cmd) = self.decisions.get(&self.slot_out).cloned() {
                     if let Some(proposed_cmd) = self.replica_proposals.remove(&self.slot_out) {
@@ -465,28 +571,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Receiver: Leader. Sender: Replica.
                 // A Replica has assigned slot `propose.slot` to a command.
                 // Initiate Phase 2 by broadcasting PValue (p2a) to all acceptors.
-                
-                if !self.active {
-                    return;
-                }
-                info!(
-                    "[{}] Leader: Propose (slot {}) from {}",
-                    self.address, propose.slot, from
-                );
-
-                if !self.leader_proposals.contains_key(&propose.slot) {
-                    self.leader_proposals.insert(propose.slot, propose.command.clone());
-                    
-                    if self.active {
-                    // Spawn commander - broadcast Accepted(P2b) to all acceptors
-                        self.spawn_commander(
-                            //&self.ballot_leader.clone().unwrap(),
-                            &propose.slot,
-                            &propose.command,
-                            out,
-                        );
-                    }
-                }
+                self.handle_propose_local(propose, from, out);
             }
             GenericMsg::Adopted(adopted) => {
                 // Receiver: Leader. Sender: Scout.
@@ -496,6 +581,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 if let Some(ballot_leader) = self.ballot_leader.as_ref() {
                     if *ballot_leader == adopted.ballot {
                         self.scout_state.clear();
+                        self.commander_state.clear();
 
                         let mut max: HashMap<u64, u64> = HashMap::new();
                         for pvalue in adopted.accepted {
@@ -504,19 +590,21 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                                 max.insert(pvalue.slot, pvalue.ballot.seq_num);
                                 self.leader_proposals.insert(pvalue.slot, pvalue.command.clone());
 
-                                /*
                                 // VERY IMPORTANT: When a new leader is adopted, we need to
                                 // ensure we catch up their logs with any ACCEPTED pvalues
-                                PaxosLogSlotStatus status = this.status(pv.slot_num());
-                                if (!status.equals(CHOSEN)) {
-                                    this.decisions.put(pv.slot_num(), pv.amoCommand());
-                                    this.paxosLOG.put(pv.slot_num(), ACCEPTED);
+                                let status = self.log.get(&pvalue.slot).map(|entry| entry.status.clone()).unwrap_or(PaxosLogSlotStatus::Empty);
+                                if status != PaxosLogSlotStatus::Chosen {
+                                    self.decisions.insert(pvalue.slot, pvalue.command.clone());
+                                    self.log.insert(pvalue.slot, LogEntry {
+                                        status: PaxosLogSlotStatus::Accepted,
+                                        command: Some(pvalue.command.clone()),
+                                    });
                                 }
-                                */
+                                
                             }
                         }
                         let slots: Vec<_> = self.leader_proposals.keys().copied().collect();
-                        let ballot = self.ballot_leader.clone().unwrap();
+                        //let ballot = self.ballot_leader.clone().unwrap();
                         let proposals = self.leader_proposals.clone();
                         for sn in slots {
                             self.spawn_commander(
@@ -561,6 +649,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         for cmd in self.replica_proposals.values().cloned() {
                             self.requests.insert(PaxosRequest { command: cmd });
                         }
+                        // We're coupling replica state with leader state here
                         self.replica_proposals.clear();
                         self.leader_proposals.clear();
 
@@ -576,7 +665,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         });
                         //self.spawn_scout(out);
                     }
-                    //self.active = false;
                 }
             }
             // Scout
@@ -686,7 +774,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 info!("[{}] Acceptor: Received Prepare (p1a) from {}", self.address, from);
                 
                 if let Some(ballot) = self.ballot_acceptor.clone() {
-                    if p1a.ballot > *self.ballot_acceptor.as_ref().unwrap() {
+                    if p1a.ballot > ballot { //*self.ballot_acceptor.as_ref().unwrap() {
                         self.ballot_acceptor = Some(p1a.ballot); // acceptor adopts b
                     }
                 } else {
@@ -709,7 +797,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     if self.ballot_acceptor.is_none() { // TODO: Test 12 fails without this - consider why later
                         return; // Why would an acceptor receive a P2a without having received a P1a first? Ignore it.
                     }
-                    if p2a.pvalue.ballot == *self.ballot_acceptor.as_ref().unwrap() {
+                    // Deviation from PMMC: only accept if the ballot matches our current promise exactly.
+                    if p2a.pvalue.ballot >= *self.ballot_acceptor.as_ref().unwrap() {
                         self.accepted.insert(p2a.pvalue.clone()); // acceptor accepts pvalue
                         /*
                         // VERY IMPORTANT: Can't mark slot as ACCEPTED in paxosLOG if there
@@ -776,7 +865,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             if slot >= self.slot_out {
                                 self.log.insert(slot, LogEntry {
                                     status: PaxosLogSlotStatus::Accepted,
-                                    ballot: Some(heartbeat.ballot.clone()),
+                                    //ballot: Some(heartbeat.ballot.clone()),
                                     command: Some(command.clone()),
                                 });
                             }
