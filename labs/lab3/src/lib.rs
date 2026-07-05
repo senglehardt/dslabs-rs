@@ -52,10 +52,10 @@ pub use messages::{
 };
 
 // Timers
-pub use timers::{ClientTimer, HeartbeatCheckTimer, HeartbeatTimer, PaxosTimer, TimerMsg};
+pub use timers::{ClientTimer, HeartbeatCheckTimer, HeartbeatTimer, PaxosPhase1Timer, PaxosPhase2Timer, TimerMsg};
 
 // Server
-pub use server::{GenericPaxosServer, PaxosLogSlotStatus, PaxosServer};
+pub use server::{GenericPaxosServer, PaxosLogSlotStatus, PaxosServer, ScoutState, CommanderState};
 
 // Client
 pub use client::{GenericPaxosClient, PaxosClient};

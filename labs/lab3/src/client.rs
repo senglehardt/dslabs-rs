@@ -35,7 +35,7 @@ impl<C: PaxosCommand, R: PaxosResult> GenericPaxosClient<C, R> {
 
 impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
     type Msg = GenericMsg<C, R>;
-    type Timer = TimerMsg;
+    type Timer = TimerMsg<C>;
 
     fn init(&mut self, _out: &mut Out<Self>) {
         // No-op — client waits for send_command.
@@ -56,7 +56,7 @@ impl<C: PaxosCommand, R: PaxosResult> Node for GenericPaxosClient<C, R> {
         }
     }
 
-    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+    fn on_timer(&mut self, timer: TimerMsg<C>, out: &mut Out<Self>) {
         if let TimerMsg::ClientTimer(client_timer) = timer
             && let Some(pending) = &self.pending
             && pending.seq_num == client_timer.seq_num

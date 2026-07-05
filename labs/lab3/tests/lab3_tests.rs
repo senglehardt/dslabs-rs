@@ -196,7 +196,7 @@ impl SearchPaxosClient {
 
 impl Node for SearchPaxosClient {
     type Msg = Msg;
-    type Timer = TimerMsg;
+    type Timer = TimerMsg<KvCommand>;
 
     fn init(&mut self, out: &mut Out<Self>) {
         let mut inner_out = Out::<PaxosClient>::new();
@@ -248,7 +248,7 @@ impl Node for SearchPaxosClient {
         }
     }
 
-    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+    fn on_timer(&mut self, timer: TimerMsg<KvCommand>, out: &mut Out<Self>) {
         let mut inner_out = Out::<PaxosClient>::new();
         self.inner.on_timer(timer, &mut inner_out);
         forward_paxos_out(&mut inner_out, out);

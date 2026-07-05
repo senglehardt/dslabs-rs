@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 
 use checker::KvCommand;
-use framework::{Address, Command, Node, Out};
-use serde::{Deserialize, Serialize};
+use framework::{Address, Command, Node, Out, Timer};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::{info, warn};
 
 use crate::amo::{GenericAMOApplication, GenericAMOCommand, PaxosApp};
@@ -44,7 +44,18 @@ pub struct LogEntry<C: PaxosCommand> {
 // Commander and Scout State
 // ---------------------------------------------------------------------------
 // TODO: eventually migrate to threads, asynchronous mpsc, or some other isolated state management. For now, we can keep this state in the main server struct and just be careful to update it correctly in the handlers.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned + Ord"))]
+pub struct ScoutState<C> {
+    leader: Address,
+    ballot: Option<Ballot>,
+    wait_for: BTreeSet<Address>,
+    pvalues: BTreeSet<PValue<C>>
+}
+impl<C: PaxosCommand> ScoutState<C> {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
 pub struct CommanderState<C> {
     leader: Address,
     wait_for: BTreeSet<Address>,
@@ -55,14 +66,7 @@ pub struct CommanderState<C> {
     command: GenericAMOCommand<C>,
     */
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ScoutState<C> {
-    leader: Address,
-    ballot: Option<Ballot>,
-    wait_for: BTreeSet<Address>,
-    pvalues: BTreeSet<PValue<C>>
-}
+impl<C: PaxosCommand> CommanderState<C> {}
 
 // ---------------------------------------------------------------------------
 // GenericPaxosServer — student stub (generic over Application)
@@ -91,7 +95,9 @@ pub struct GenericPaxosServer<A: PaxosApp> {
     pub leader_proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
     pub ballot_leader: Option<Ballot>,
     pub active_leader_ballot: Option<Ballot>, // Ballot of the active leader
-
+    pub distinguished_proposer: Address, // Preferred proposer for leader election and forwarding
+    pub leader_pinged_since_last_pingcheck_timer: bool, // Track if the leader has been pinned since the last ping check timer
+    
     // TODO: Consider creating threads for Commander and Scout
     // Scout state
     pub scout_sequence_num: u64,
@@ -131,6 +137,8 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             leader_proposals: BTreeMap::new(),
             ballot_leader: Some(Ballot { seq_num: INITIAL_BALLOT_NUM, address: address.clone() }),
             active_leader_ballot: None, // Ballot of the active leader
+            distinguished_proposer: servers.iter().max().cloned().unwrap_or(address.clone()),
+            leader_pinged_since_last_pingcheck_timer: true,
 
             // Scout State
             scout_sequence_num: 0,
@@ -185,6 +193,10 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 out.send(server.clone(), msg.clone());
             }
         }
+    }
+
+    pub fn is_distinguished_proposer(&self) -> bool {
+        self.address == self.distinguished_proposer
     }
 
     /// Propose a new command from a client request.
@@ -333,6 +345,17 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             state.wait_for.insert(server.clone());
             out.send(server.clone(), GenericMsg::Accept(p2a.clone()));
         }
+        
+        out.set_timer(
+            TimerMsg::PaxosPhase2Timer(
+                crate::PaxosPhase2Timer {
+                    commander_sequence_num: self.commander_sequence_num,
+                    commander_state: state.clone(),
+                } ), 
+                PAXOS_RETRY_MS,
+                PAXOS_RETRY_MS
+        );
+
         /*
         this.commanderSequenceNum++; // We can replace this with slotNum in this function
         this.waitforCommander.put(this.commanderSequenceNum, new HashSet<>(Arrays.asList(this.servers)));
@@ -374,20 +397,20 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
 impl<A: PaxosApp> Node for GenericPaxosServer<A> {
     type Msg = GenericMsg<A::Command, A::Result>;
-    type Timer = TimerMsg;
+    type Timer = TimerMsg<A::Command>;
 
     fn init(&mut self, out: &mut Out<Self>) {
+        // Liveness fix (single change): avoid initial split-vote storms by allowing
+        // exactly one deterministic starter to run the first scout.
+        //if self.address == *self.servers.iter().max().unwrap() {
+        info!("Leader {} spawning scout", self.address);
+        self.spawn_scout(out);
+        //}
         out.set_timer(
             TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer {}),
             HEARTBEAT_CHECK_MS,
             HEARTBEAT_CHECK_MS,
         );
-        // Liveness fix (single change): avoid initial split-vote storms by allowing
-        // exactly one deterministic starter to run the first scout.
-        if self.address == *self.servers.iter().max().unwrap() {
-            info!("Leader {} spawning scout", self.address);
-            self.spawn_scout(out);
-        }
     }
 
     fn handle(
@@ -406,7 +429,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 
                 // Capture original client address for when forwarding to active leader
                 let client_addr = request.command.client.clone();
-                let direct_client = from == client_addr;
+                //let direct_client = from == client_addr;
 
                 if self.app.already_executed(&request.command) {
                     // Only replay when this exact seq was executed; replying with a newer cached
@@ -617,12 +640,12 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         self.active = true;
 
                         self.active_leader_ballot = Some(adopted.ballot.clone());
+                        self.distinguished_proposer = adopted.ballot.address.clone();
 
                         // Drain any pending client requests immediately so they enter
                         // Phase 2 under the new ballot without waiting for the client to retry.
                         self.propose(out);
                         out.set_timer(TimerMsg::HeartbeatTimer(crate::HeartbeatTimer), HEARTBEAT_MS, HEARTBEAT_MS);
-                        out.set_timer(TimerMsg::PaxosTimer(crate::PaxosTimer), PAXOS_RETRY_MS, PAXOS_RETRY_MS);
                     }
                 }
             }
@@ -635,6 +658,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         self.active = false;
                         
                         self.active_leader_ballot = Some(preempted.ballot_leader.clone());
+                        self.distinguished_proposer = preempted.ballot_leader.address.clone();
 
                         // [Change 2] Reclaim orphaned proposals: any slots this server proposed
                         // but that were not yet decided are re-queued as pending requests.
@@ -664,6 +688,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             address: self.address.clone(),
                         });
                         //self.spawn_scout(out);
+                        // "If you get preempted, don't immediately try for election again!"
                     }
                 }
             }
@@ -739,6 +764,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         // P2b replies for the same slot don't each generate another Preempted
                         // message, which would cascade-bump ballot_leader on every arrival.
                         self.commander_state.remove(&p2b.commander_sequence_num);
+                        // TODO: Don't send messages to oneself
                         out.send(
                             self.address.clone(),
                             GenericMsg::Preempted(Preempted { ballot_leader: p2b.ballot }),
@@ -839,6 +865,39 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             // ---------------------------------------------------------------
             // This server is acting as: Server (leader stability)
             // ---------------------------------------------------------------
+            /*
+            private void handleLeaderHeartBeat(LeaderHeartBeat m, Address sender) { // Leaders to Followers
+                if (!this.iAmDistinguishedProposer()) {
+                        //&& m.ballotLeader().equals(this.distinguishedProposerBallot)) { // Comparing ballots should control for stale LeaderHeartBeat
+                    // TODO: also put the following in the rest of the acceptor methods when the acceptor is not the distingquished proposer (or it is null)
+                    this.leaderPingedSinceLastHeartBeatCheckTimer = true;
+                    this.send(new FollowerHeartBeat(this.slot_out), sender);
+                    this.replicaSlotOutServerMap.put(sender, m.minimumSlotOutAcrossServers()); // This updates the value for the followers - might speed up if elected
+                    this.callGarbageCollection(m.minimumSlotOutAcrossServers()); // Follower Garbage Collection
+                }
+            }
+            /*
+            Every PaxosServer should have a HeartbeatCheckTimer which ticks, firing
+            periodically, exactly like the PingCheckTimer in Project 3. While in
+            follower mode, if a node sees two of these timers in a row without receiving
+            a message from the node it thinks is the active leader (the one with the
+            largest ballot it's seen), it should then attempt to become active and start
+            phase 1 of Paxos. */
+            private void onFollowerHeartbeatCheckTimer(FollowerHeartbeatCheckTimer t) {
+                // Only followers track leader heart beats
+                if (!this.iAmDistinguishedProposer()) {
+                    if (!this.leaderPingedSinceLastHeartBeatCheckTimer) { // Distinguished Proposer has failed if no receipt of heart beat
+                        //System.out.println(this.address() + " follower timeout, did not receive leader heart beat"); // //LOGGER.log(Level.FINER,
+                        //set(new RetryLeaderElectionTimer(this.ballotLeader), RETRY_LEADER_ELECTION_TIMER + ((int)(Math.random() * 15)));
+                        this.startPhase1Scout(); // Spawn Scout
+                        //return; // Don't want to restart FollowerHeartbeatCheckTimer
+                    }
+                    //this.leaderPingedSinceLastHeartBeatCheckTimer = false; // IMPORTANT: Causes test 14 to fail
+                    // Need to keep pinging leader in case I get caught behind a partition
+                    set(new FollowerHeartbeatCheckTimer(t.ballotLeader()), FOLLOWER_HEARTBEAT_CHECK_RETRY_MILLIS);// + ((int)(Math.random() * 50))); // 2)...this order is very important to passing test 6
+                }
+            }
+            */
             GenericMsg::Heartbeat(heartbeat) => {
                 // Receiver: Server. Sender: Leader.
                 // Periodic liveness ping from the active leader.
@@ -846,6 +905,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 
                 info!("[{}] Server: Heartbeat from {}", self.address, from);
                 if let Some(ballot) = self.ballot_leader.as_ref() {
+                    self.leader_pinged_since_last_pingcheck_timer = true;
                     if heartbeat.ballot >= *ballot {
                         // EXPERIMENTAL: aggressively clear local scout/commander state on
                         // demotion to reduce stale retries from old ballots.
@@ -857,6 +917,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         self.active = false;
                         self.ballot_leader = Some(heartbeat.ballot.clone());
                         self.active_leader_ballot = Some(heartbeat.ballot.clone());
+                        self.distinguished_proposer = heartbeat.ballot.address.clone();
                         // Sync our executed_through with the leader's
                         // If the leader has executed through slot N, next to execute is N+1
                         let leader_next_slot = heartbeat.executed_through.saturating_add(1);
@@ -891,27 +952,9 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
         }
     }
 
-    fn on_timer(&mut self, timer: TimerMsg, out: &mut Out<Self>) {
+    fn on_timer(&mut self, timer: TimerMsg<A::Command>, out: &mut Out<Self>) {
         match timer {
-            TimerMsg::HeartbeatCheckTimer(_) => {
-                if self.active {
-                } else if self.heartbeat_received {
-                    self.heartbeat_received = false;
-                } else {
-                    self.ballot_leader = Some(Ballot {
-                        seq_num: self.ballot_leader.as_ref().unwrap().seq_num + 1,
-                        address: self.address.clone(),
-                    });
-                    self.spawn_scout(out);
-                }
-                // Keep liveness checks periodic for all server states (leader or follower).
-                out.set_timer(
-                    TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer),
-                    crate::HEARTBEAT_CHECK_MS,
-                    crate::HEARTBEAT_CHECK_MS,
-                );
-            }
-            TimerMsg::HeartbeatTimer(_) => {
+            TimerMsg::HeartbeatTimer(timer) => {
                 // If we are the active leader, send heartbeat to all servers.
                 if self.active {
                     let heartbeat = GenericMsg::Heartbeat(crate::Heartbeat {
@@ -931,34 +974,78 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // - `HeartbeatTimer`: If leader, send `Msg::Heartbeat` to all servers.
                 // Reset timer.
             }
-            TimerMsg::PaxosTimer(_) => {
-                let scouts: Vec<_> = self.scout_state
-                    .iter()
-                    .map(|(&seq_num, state)| (seq_num, state.ballot.clone().unwrap()))
-                    .collect();
-                for (seq_num, ballot) in scouts {
-                    let p1a = P1a { scout_sequence_num: seq_num, ballot };
-                    for server in self.servers.clone() {
-                        out.send(server, GenericMsg::Prepare(p1a.clone()));
-                    }
+            TimerMsg::HeartbeatCheckTimer(timer) => {
+                if self.active {
+                } else if self.heartbeat_received {
+                    self.heartbeat_received = false;
+                } else {
+                    self.ballot_leader = Some(Ballot {
+                        seq_num: self.ballot_leader.as_ref().unwrap().seq_num + 1,
+                        address: self.address.clone(),
+                    });
+                    self.spawn_scout(out);
                 }
-
-                let commanders: Vec<_> = self.commander_state
-                    .iter()
-                    .map(|(&seq_num, state)| (seq_num, state.pvalue.clone()))
-                    .collect();
-                for (seq_num, pvalue) in commanders {
-                    let p2a = P2a { commander_sequence_num: seq_num, pvalue };
-                    for server in self.servers.clone() {
-                        out.send(server, GenericMsg::Accept(p2a.clone()));
-                    }
-                }
+                // Keep liveness checks periodic for all server states (leader or follower).
                 out.set_timer(
-                    TimerMsg::PaxosTimer(crate::PaxosTimer),
-                    PAXOS_RETRY_MS,
-                    PAXOS_RETRY_MS,
+                    TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer),
+                    crate::HEARTBEAT_CHECK_MS,
+                    crate::HEARTBEAT_CHECK_MS,
                 );
+            }
+            // Scout
+            TimerMsg::PaxosPhase1Timer(timer) => {
+            
+                // TODO: Consider whether we want to only retry if we are the active leader
+                // THIS would not make sense because phase 1 is about becoming the active leader if my logic is correct
+
+                // Retry any in-progress Phase 1 operations. This is important for liveness when messages are dropped.
+                if let Some(state) = self.scout_state.get(&timer.scout_sequence_num) {
+                    for server in self.servers.clone() {
+                        if state.wait_for.contains(&server) {
+                            let p1a = P1a { scout_sequence_num: timer.scout_sequence_num, ballot: state.ballot.clone().unwrap() };
+                            out.send(server, GenericMsg::Prepare(p1a));
+                        }
+                    }
+                    out.set_timer(
+                        TimerMsg::PaxosPhase1Timer(
+                            crate::PaxosPhase1Timer {
+                                scout_sequence_num: timer.scout_sequence_num,
+                                scout_state: state.clone()
+                            }),
+                        PAXOS_RETRY_MS,
+                        PAXOS_RETRY_MS,
+                    );
+                }
+                
                 //- `PaxosTimer`: Retry any in-progress Phase 1 or Phase 2 operations.
+            }
+            // Commander
+            TimerMsg::PaxosPhase2Timer(timer) => {
+                
+                // TODO: Consider whether we want to only retry if we are the active leader
+                /*if !self.active {
+                    return;
+                }*/
+
+                // Retry any in-progress Phase 2 operations. This is important for liveness when messages are dropped.
+                if let Some(state) = self.commander_state.get(&timer.commander_sequence_num) {
+                    for server in self.servers.clone() {
+                        if state.wait_for.contains(&server) {
+                            let p2a = P2a { commander_sequence_num: timer.commander_sequence_num, pvalue: state.pvalue.clone() };
+                            out.send(server, GenericMsg::Accept(p2a));
+                        }
+                    }
+                    
+                    out.set_timer(
+                        TimerMsg::PaxosPhase2Timer(
+                            crate::PaxosPhase2Timer {
+                                commander_sequence_num: timer.commander_sequence_num,
+                                commander_state: state.clone()
+                            }),
+                        PAXOS_RETRY_MS,
+                        PAXOS_RETRY_MS,
+                    );
+                }
             }
             TimerMsg::ClientTimer(_) => {}
         }
