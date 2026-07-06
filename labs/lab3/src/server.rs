@@ -13,7 +13,7 @@ use crate::ballot::{Ballot, INITIAL_BALLOT_NUM};
 use crate::kvstore::KVStore;
 use crate::messages::GenericMsg;
 use crate::timers::TimerMsg;
-use crate::{Adopted, Decide, HEARTBEAT_MS, HeartbeatReply, P1a, P1b, P2a, P2b, PAXOS_RETRY_MS, PValue, PaxosReply, PaxosRequest, Preempted, Propose};
+use crate::{Adopted, Decide, HEARTBEAT_MS, HeartbeatReply, P1a, P1b, P2a, P2b, PAXOS_P1A_RETRY_MS, PAXOS_P2A_RETRY_MS, PValue, PaxosReply, PaxosRequest, Preempted, Propose};
 use crate::{HeartbeatCheckTimer, PaxosCommand, HEARTBEAT_CHECK_MS, WINDOW};
 
 // ---------------------------------------------------------------------------
@@ -208,14 +208,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         self.address == self.distinguished_proposer
     }
 
-    fn arm_heartbeat_check(&self, out: &mut Out<Self>, ballot: Ballot) {
-        out.set_timer(
-            TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot }),
-            HEARTBEAT_CHECK_MS,
-            HEARTBEAT_CHECK_MS,
-        );
-    }
-
     pub fn spawn_scout(&mut self, out: &mut Out<Self>) {
         self.scout_sequence_num += 1;
         
@@ -245,8 +237,8 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     scout_sequence_num: self.scout_sequence_num,
                     scout_state: state.clone(),
                 }),
-                PAXOS_RETRY_MS,
-                PAXOS_RETRY_MS,
+                PAXOS_P1A_RETRY_MS,
+                PAXOS_P1A_RETRY_MS,
             );
         }
     }
@@ -304,8 +296,8 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                         commander_sequence_num: self.commander_sequence_num,
                         commander_state: state.clone(),
                     } ), 
-                    PAXOS_RETRY_MS,
-                    PAXOS_RETRY_MS
+                    PAXOS_P2A_RETRY_MS,
+                    PAXOS_P2A_RETRY_MS
             );
         }
 
@@ -747,7 +739,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         if let Some(ballot) = self.ballot_leader.as_ref() {
             if preempted.ballot_leader > *ballot {
                 self.active = false;
-                
+
                 self.active_leader_ballot = Some(preempted.ballot_leader.clone());
                 self.distinguished_proposer = preempted.ballot_leader.address.clone();
 
@@ -782,9 +774,13 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     seq_num: preempted.ballot_leader.seq_num + 1,
                     address: self.address.clone(),
                 });
-                self.arm_heartbeat_check(out, self.ballot_leader.clone().unwrap());
-                //self.spawn_scout(out);
+                out.set_timer(
+                    TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot: self.ballot_leader.clone().unwrap() }),
+                    HEARTBEAT_CHECK_MS,
+                    HEARTBEAT_CHECK_MS,
+                );
                 // "If you get preempted, don't immediately try for election again!"
+                //self.spawn_scout(out);
             }
         }
     }
@@ -1080,7 +1076,30 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             executed_through: self.slot_out.saturating_sub(1),
                         }));
                         
-                        self.arm_heartbeat_check(out, heartbeat.ballot.clone());
+                        out.set_timer(
+                            TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot: heartbeat.ballot.clone() }),
+                            HEARTBEAT_CHECK_MS,
+                            HEARTBEAT_CHECK_MS,
+                        );
+                        
+                        // The following is sufficient to get test 16 to pass (holes)
+                        /*
+                        info!("[{}] Server: Heartbeat from {}", self.address, from);
+                        
+                        self.leader_heartbeat_received = true;
+                        
+                        out.send(from, GenericMsg::HeartbeatReply(HeartbeatReply {
+                            ballot: heartbeat.ballot.clone(),
+                            executed_through: self.slot_out.saturating_sub(1),
+                        }));
+                        
+                        out.set_timer(
+                            TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot: heartbeat.ballot.clone() }),
+                            HEARTBEAT_CHECK_MS,
+                            HEARTBEAT_CHECK_MS,
+                        );
+                        */
+                        
                         // HeartbeatCheckTimer is periodic and re-armed only in on_timer.
                         // Re-arming here would accumulate duplicate timers and trigger
                         // unnecessary election churn.
@@ -1137,14 +1156,17 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
 
                 if timer.ballot != current_ballot {
                     // TODO: Come back to this; can't a leader work on multiple ballots at the same time?
-                    //self.arm_heartbeat_check(out, current_ballot);
+                    /*out.set_timer(
+                        TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot: current_ballot }),
+                        HEARTBEAT_CHECK_MS,
+                        HEARTBEAT_CHECK_MS,
+                    );*/
                     return;
                 }
 
                 let saw_heartbeat = std::mem::replace(&mut self.leader_heartbeat_received, false);
 
                 if !saw_heartbeat {
-                    let old_ballot = self.ballot_leader.clone().unwrap();
                     self.ballot_leader = Some(Ballot {
                         seq_num: self.ballot_leader.as_ref().unwrap().seq_num + 1,
                         address: self.address.clone(),
@@ -1155,7 +1177,11 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     self.spawn_scout(out);
                 }
 
-                self.arm_heartbeat_check(out, self.ballot_leader.clone().unwrap());
+                out.set_timer(
+                    TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot: self.ballot_leader.clone().unwrap() }),
+                    HEARTBEAT_CHECK_MS,
+                    HEARTBEAT_CHECK_MS,
+                );
             }
             // Scout
             TimerMsg::PaxosPhase1Timer(timer) => {
@@ -1188,8 +1214,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                                 scout_sequence_num: timer.scout_sequence_num,
                                 scout_state: state
                             }),
-                        PAXOS_RETRY_MS,
-                        PAXOS_RETRY_MS,
+                        PAXOS_P1A_RETRY_MS,
+                        PAXOS_P1A_RETRY_MS,
                     );
                 }
                 
@@ -1229,8 +1255,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                                 commander_sequence_num: timer.commander_sequence_num,
                                 commander_state: state
                             }),
-                        PAXOS_RETRY_MS,
-                        PAXOS_RETRY_MS,
+                        PAXOS_P2A_RETRY_MS,
+                        PAXOS_P2A_RETRY_MS,
                     );
                 }
             }
