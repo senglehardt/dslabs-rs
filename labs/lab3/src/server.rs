@@ -90,7 +90,7 @@ pub struct GenericPaxosServer<A: PaxosApp> {
     pub leader_proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
     pub ballot_leader: Option<Ballot>,
     pub active_leader_ballot: Option<Ballot>, // Ballot of the active leader
-    pub distinguished_proposer: Address, // Preferred proposer for leader election and forwarding
+    //pub distinguished_proposer: Address, // Preferred proposer for leader election and forwarding
     
     pub followers_executed_through: BTreeMap<Address, u64>, // Track each follower's executed_through for GC
     pub leader_heartbeat_received: bool,
@@ -131,7 +131,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             leader_proposals: BTreeMap::new(),
             ballot_leader: Some(Ballot { seq_num: INITIAL_BALLOT_NUM, address: address.clone() }),
             active_leader_ballot: None, // Ballot of the active leader
-            distinguished_proposer: servers.iter().max().cloned().unwrap_or(address.clone()),
+            //distinguished_proposer: servers.iter().max().cloned().unwrap_or(address.clone()),
 
             followers_executed_through: BTreeMap::new(),
             leader_heartbeat_received: true, // Start with true to avoid immediate heartbeat check timer firing before first heartbeat is received
@@ -204,9 +204,9 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         }
     }
 
-    pub fn is_distinguished_proposer(&self) -> bool {
+    /*pub fn is_distinguished_proposer(&self) -> bool {
         self.address == self.distinguished_proposer
-    }
+    }*/
 
     pub fn spawn_scout(&mut self, out: &mut Out<Self>) {
         self.scout_sequence_num += 1;
@@ -566,7 +566,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 self.active = true;
 
                 self.active_leader_ballot = Some(adopted.ballot.clone());
-                self.distinguished_proposer = adopted.ballot.address.clone();
+                //self.distinguished_proposer = adopted.ballot.address.clone();
 
                 // Drain any pending client requests immediately so they enter
                 // Phase 2 under the new ballot without waiting for the client to retry.
@@ -741,7 +741,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 self.active = false;
 
                 self.active_leader_ballot = Some(preempted.ballot_leader.clone());
-                self.distinguished_proposer = preempted.ballot_leader.address.clone();
+                //self.distinguished_proposer = preempted.ballot_leader.address.clone();
 
                 // [Change 2] Reclaim orphaned proposals: any slots this server proposed
                 // but that were not yet decided are re-queued as pending requests.
@@ -813,9 +813,13 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Receiver: Replica. Sender: Client.
                 // A new client command arrives; add to requests and call propose().
                 
+                // THINK deeply about whether we should couple a leader and replica as the same active server
+                // Important: We're coupling replica state with leader state here
+                // Forward client requests - Speeds things up (potentially) for test 16
+                
                 // Capture original client address for when forwarding to active leader
                 let client_addr = request.command.client.clone();
-                //let direct_client = from == client_addr;
+                let direct_client = from == client_addr;
 
                 if self.app.already_executed(&request.command) {
                     // Only replay when this exact seq was executed; replying with a newer cached
@@ -848,9 +852,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     return;
                 }
 
-                // THINK deeply about whether we should couple a leader and replica as the same active server
-                // Important: We're coupling replica state with leader state here
-                // Forward client requests - Speeds things up (potentially) for test 16
+                /*
                 if !self.active { // Is Follower
                     // Forwarding results in too many messages failing test 10
                     if let Some(ballot) = &self.active_leader_ballot { // Starts as None in init()
@@ -858,8 +860,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     } 
                     return;
                 }
-
-                /*
+                */
                 if !self.active { // Is Follower
                     // Forwarding results in too many messages failing test 10
                     if let Some(ballot) = self.active_leader_ballot.as_ref() {
@@ -875,7 +876,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     }
                     return; // Followers drop local handling of client requests
                 }
-                */
+                
                 
                 // Important: We're coupling replica state with leader state here
                 if self.leader_proposals.values().any(|proposed| proposed.client == request.command.client && proposed.seq_num == request.command.seq_num) {
@@ -1054,9 +1055,11 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                         // A valid leader heartbeat means this server is a follower for that ballot.
                         self.active = false;
                         self.leader_heartbeat_received = true;
-                        self.ballot_leader = Some(heartbeat.ballot.clone());
-                        self.active_leader_ballot = Some(heartbeat.ballot.clone());
-                        self.distinguished_proposer = heartbeat.ballot.address.clone();
+                        
+                        // The following commented out lines cause test 16 to fail:
+                        // Now it at least sometimes passes
+                        //self.ballot_leader = Some(heartbeat.ballot.clone());
+                        //self.active_leader_ballot = Some(heartbeat.ballot.clone());
                         
                         // Sync our executed_through with the leader's
                         // If the leader has executed through slot N, next to execute is N+1
@@ -1082,7 +1085,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             HEARTBEAT_CHECK_MS,
                         );
                         
-                        // The following is sufficient to get test 16 to pass (holes)
+                        // The following is sufficient to get test 16 (tolerates holes) to pass in contrast to above
                         /*
                         info!("[{}] Server: Heartbeat from {}", self.address, from);
                         
