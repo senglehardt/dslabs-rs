@@ -218,15 +218,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
     pub fn spawn_scout(&mut self, out: &mut Out<Self>) {
         self.scout_sequence_num += 1;
-        warn!(
-            "[{}] T14TRACE spawn_scout scout_seq={} ballot={:?} active={} slot_in={} slot_out={}",
-            self.address,
-            self.scout_sequence_num,
-            self.ballot_leader,
-            self.active,
-            self.slot_in,
-            self.slot_out
-        );
+        
         self.scout_state.insert(self.scout_sequence_num, ScoutState {
             leader: self.address.clone(),
             wait_for: self.servers.iter().cloned().collect(),
@@ -243,7 +235,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 server,
                 message,
                 GenericMsg::Prepare,
-                Self::handle_prepare,
+                Self::handle_p1a_prepare,
                 out,
             );
         }
@@ -300,7 +292,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 server,
                 p2a.clone(),
                 GenericMsg::Accept,
-                Self::handle_accept,
+                Self::handle_p2a_accept,
                 out,
             );
         }
@@ -353,15 +345,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 let request = self.requests.pop_first().unwrap();
                 let command = request.command;
                 let slot = self.slot_in; // capure value to use in both proposals and send to leader
-                warn!(
-                    "[{}] T14TRACE propose_assign client={} seq={} slot={} active={} ballot={:?}",
-                    self.address,
-                    command.client,
-                    command.seq_num,
-                    slot,
-                    self.active,
-                    self.ballot_leader
-                );
+                
                 self.replica_proposals.insert(slot, command.clone());
                 // Send Propose to the known leader only (ballot_leader.address).
                 // Broadcasting to all servers causes O(n) Propose messages per command
@@ -430,24 +414,9 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         if !self.app.already_executed(&amo_cmd) {
             let result = self.app.execute(amo_cmd.clone());
             self.slot_out += 1;
-            warn!(
-                "[{}] T14TRACE perform_exec client={} seq={} slot_out_after={} active={}",
-                self.address,
-                amo_cmd.client,
-                amo_cmd.seq_num,
-                self.slot_out,
-                self.active
-            );
+            
             // Important: We're coupling replica state with leader state here
             if self.active {
-                warn!(
-                    "[{}] T14TRACE reply_send client={} seq={} slot_out={} ballot={:?}",
-                    self.address,
-                    amo_cmd.client,
-                    amo_cmd.seq_num,
-                    self.slot_out,
-                    self.ballot_leader
-                );
                 out.send(amo_cmd.client, GenericMsg::PaxosReply(PaxosReply { result }));
             }
         }
@@ -458,7 +427,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         */
     }
 
-    pub fn handle_prepare(&mut self, p1a: P1a, from: Address, out: &mut Out<Self>) {
+    pub fn handle_p1a_prepare(&mut self, p1a: P1a, from: Address, out: &mut Out<Self>) {
         // Receiver: Acceptor. Sender: Leader. (Received p1a)
         // Leader is claiming ballot `prepare.ballot`.
         // Reply with Promise (p1b) if ballot > our current promise.
@@ -481,12 +450,12 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             from,
             p1b,
             GenericMsg::Promise,
-            Self::handle_promise_local,
+            Self::handle_p1b_promise_local,
             out,
         )
     }
 
-    pub fn handle_promise_local(&mut self, mut p1b: P1b<A::Command>, from: Address, out: &mut Out<Self>) {
+    pub fn handle_p1b_promise_local(&mut self, mut p1b: P1b<A::Command>, from: Address, out: &mut Out<Self>) {
         // Receiver: Leader. Sender: Acceptor. (Received p1b)
         // Response to our Prepare (p1a). Carries already-accepted pvalues
         // so we can compute pmax before starting Phase 2.
@@ -496,47 +465,40 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             if *ballot_leader > p1b.ballot {
                 return; // Ignore stale p1b from an old ballot
             }
-            else if *ballot_leader == p1b.ballot
+            if *ballot_leader == p1b.ballot
                 && self
                     .scout_state
                     .get(&p1b.scout_sequence_num)
-                    .map(|state| state.wait_for.contains(&from))
+                    .map(|state| 
+                        state.wait_for.contains(&from)
+                        // Don't continue if quorum already reached (unlikely this is possible because scout state should have been removed after quorum, but just in case)
+                        //&& (state.wait_for.len() as f64) >= (self.servers.len() as f64) / 2.0
+                    )
                     .unwrap_or(false)
             {
-                let mut adopted_to_handle: Option<Adopted<A::Command>> = None;
-                let mut should_remove_scout = false;
                 if let Some(state) = self.scout_state.get_mut(&p1b.scout_sequence_num) {
                     state.pvalues.append(&mut p1b.accepted);
                     state.wait_for.remove(&from);
                     if (state.wait_for.len() as f64) < (self.servers.len() as f64) / 2.0 {
                         // Quorum of promises received — pmax is now in self.scout_pvalues.
-                        adopted_to_handle = Some(Adopted {
+                        let adopted = Adopted {
                             ballot: state.ballot.clone().unwrap(),
                             accepted: state.pvalues.clone(),
-                        });
-                        should_remove_scout = true;
+                        };
+                        self.scout_state.remove(&p1b.scout_sequence_num);
+                        self.handle_adopted_local(adopted, self.address.clone(), out);
+                        //should_remove_scout = true;
                     }
-                }
-                if should_remove_scout {
-                    self.scout_state.remove(&p1b.scout_sequence_num);
-                }
-                if let Some(adopted) = adopted_to_handle {
-                    // Scout and leader are colocated; handle adoption locally.
-                    self.handle_adopted_local(adopted, self.address.clone(), out);
                 }
             } else {
                 // state might be None if stale message arrives or scout state was already removed after quorum; in either case, we can ignore the message.
-                let mut preempted_to_handle: Option<Preempted> = None;
                 if self.scout_state.get_mut(&p1b.scout_sequence_num).is_some() {
                     if p1b.ballot > *ballot_leader {
-                        preempted_to_handle = Some(Preempted {
+                        let preempted = Preempted {
                             ballot_leader: p1b.ballot,
-                        });
+                        };
+                        self.handle_preempted_local(preempted, self.address.clone(), out);
                     }
-                }
-                if let Some(preempted) = preempted_to_handle {
-                    // Scout and leader are colocated; handle preemption locally.
-                    self.handle_preempted_local(preempted, self.address.clone(), out);
                 }
             }
         }
@@ -632,14 +594,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         // Receiver: Replica. Sender: Leader.
         // A slot is chosen; execute the command and reply to the client.
         info!("[{}] Replica: Decide from {}", self.address, from);
-        warn!(
-            "[{}] T14TRACE decide_recv slot={} client={} seq={} slot_out_before={}",
-            self.address,
-            decide.slot,
-            decide.command.client,
-            decide.command.seq_num,
-            self.slot_out
-        );
         /*
         // Reconfig commands bypass the AMO application layer — the replica Decide handler (when you implement it)
         // should call cmd.command.reconfig_servers() and update self.leaders instead of calling self.app.execute().
@@ -677,7 +631,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         self.propose(out);
     }
 
-    pub fn handle_accepted(&mut self, p2b: P2b, from: Address, out: &mut Out<Self>) {
+    pub fn handle_p2b_accepted(&mut self, p2b: P2b, from: Address, out: &mut Out<Self>) {
         // Receiver: Leader. Sender: Acceptor. (Received p2b)
         // Response to our Accept (p2a). Once a quorum reply,
         // the slot is chosen and we broadcast Decide.
@@ -685,51 +639,46 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             return; // Ignore p2b if not active leader
         }
         info!("[{}] Leader: Accepted (p2b) from {}", self.address, from);
-        let mut preempt_ballot: Option<Ballot> = None;
-        let mut decided_to_broadcast: Option<Decide<A::Command>> = None;
-        if let Some(state) = self.commander_state.get_mut(&p2b.commander_sequence_num) {
+        if let Some(state) = self.commander_state.get_mut(&p2b.commander_sequence_num)
+            // Don't continue if quorum already reached (unlikely this is possible because scout state should have been removed after quorum, but just in case)
+        {
             if p2b.ballot < state.pvalue.ballot {
                 return; // Ignore stale p2b from an old ballot
             }
             if state.pvalue.ballot == p2b.ballot
                 && state.wait_for.contains(&from)
+                //&& (state.wait_for.len() as f64) >= (self.servers.len() as f64) / 2.0
             {
                 state.wait_for.remove(&from);
                 if (state.wait_for.len() as f64) < (self.servers.len() as f64) / 2.0 {
-                    decided_to_broadcast = Some(Decide {
+                    let decide = Decide {
                         slot: state.pvalue.slot,
                         command: state.pvalue.command.clone(),
-                    });
+                    };
+                    self.commander_state.remove(&p2b.commander_sequence_num);
+                    for replica in self.servers.clone() {
+                        self.dispatch_local_or_send(
+                            replica,
+                            decide.clone(),
+                            GenericMsg::Decide,
+                            Self::handle_decide,
+                            out,
+                        );
+                    }
                 }
             } else if p2b.ballot > state.pvalue.ballot {
                 // Remove the commander before sending Preempted so that any subsequent
                 // P2b replies for the same slot don't each generate another Preempted
                 // message, which would cascade-bump ballot_leader on every arrival.
-                preempt_ballot = Some(p2b.ballot.clone());
+                let preempted = p2b.ballot.clone();
+                self.commander_state.remove(&p2b.commander_sequence_num);
+                // Commander and leader are colocated; handle preemption locally.
+                self.handle_preempted_local(Preempted { ballot_leader: preempted }, self.address.clone(), out);
             }
-        }
-        // Consider moving this up to above flow control to make cleaner
-        if let Some(decide) = decided_to_broadcast {
-            self.commander_state.remove(&p2b.commander_sequence_num);
-            for replica in self.servers.clone() {
-                self.dispatch_local_or_send(
-                    replica,
-                    decide.clone(),
-                    GenericMsg::Decide,
-                    Self::handle_decide,
-                    out,
-                );
-            }
-        }
-        // Consider moving this up to above flow control to make cleaner
-        if let Some(ballot) = preempt_ballot {
-            self.commander_state.remove(&p2b.commander_sequence_num);
-            // Commander and leader are colocated; handle preemption locally.
-            self.handle_preempted_local(Preempted { ballot_leader: ballot }, self.address.clone(), out);
         }
     }
 
-    pub fn handle_accept(&mut self, p2a: P2a<A::Command>, from: Address, out: &mut Out<Self>) {
+    pub fn handle_p2a_accept(&mut self, p2a: P2a<A::Command>, from: Address, out: &mut Out<Self>) {
         // Receiver: Acceptor. Sender: Leader. (Received p2a)
         // Leader proposes a command for a slot under `accept.ballot`.
         // Reply with Accepted (p2b) if ballot >= our current promise.
@@ -768,7 +717,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     from,
                     p2b,
                     GenericMsg::Accepted,
-                    Self::handle_accepted,
+                    Self::handle_p2b_accepted,
                     out,
                 );
             }
@@ -797,15 +746,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         info!("[{}] Leader: Preempted by ballot {} from {}", self.address, preempted.ballot_leader.seq_num, from);
         if let Some(ballot) = self.ballot_leader.as_ref() {
             if preempted.ballot_leader > *ballot {
-                warn!(
-                    "[{}] T14TRACE preempted old_ballot={:?} incoming={:?} active_before={} slot_in={} slot_out={}",
-                    self.address,
-                    ballot,
-                    preempted.ballot_leader,
-                    self.active,
-                    self.slot_in,
-                    self.slot_out
-                );
                 self.active = false;
                 
                 self.active_leader_ballot = Some(preempted.ballot_leader.clone());
@@ -842,12 +782,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     seq_num: preempted.ballot_leader.seq_num + 1,
                     address: self.address.clone(),
                 });
-                warn!(
-                    "[{}] T14TRACE preempted_transition new_ballot={:?} active_after={}",
-                    self.address,
-                    self.ballot_leader,
-                    self.active
-                );
                 self.arm_heartbeat_check(out, self.ballot_leader.clone().unwrap());
                 //self.spawn_scout(out);
                 // "If you get preempted, don't immediately try for election again!"
@@ -885,15 +819,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 
                 // Capture original client address for when forwarding to active leader
                 let client_addr = request.command.client.clone();
-                warn!(
-                    "[{}] T14TRACE request_recv client={} seq={} active={} ballot={:?} active_leader_ballot={:?}",
-                    self.address,
-                    request.command.client,
-                    request.command.seq_num,
-                    self.active,
-                    self.ballot_leader,
-                    self.active_leader_ballot
-                );
                 //let direct_client = from == client_addr;
 
                 if self.app.already_executed(&request.command) {
@@ -934,16 +859,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     // Forwarding results in too many messages failing test 10
                     if let Some(ballot) = &self.active_leader_ballot { // Starts as None in init()
                         out.send(ballot.address.clone(), GenericMsg::PaxosRequest(request.clone()));
-                    } else {
-                        warn!(
-                            "[{}] T14TRACE follower_request action=queue_only_stale_or_unknown_leader client={} seq={} ballot_leader={:?} active_leader_ballot={:?}",
-                            self.address,
-                            request.command.client,
-                            request.command.seq_num,
-                            self.ballot_leader,
-                            self.active_leader_ballot
-                        );
-                    }
+                    } 
                     return;
                 }
 
@@ -1021,6 +937,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 self.propose(out);
             }
             GenericMsg::Decide(decide) => {
+                // Receiver: Replica. Sender: Leader.
+                // A slot is chosen; execute the command and reply to the client.
                 self.handle_decide(decide, from, out);
             }
 
@@ -1049,14 +967,14 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Receiver: Leader. Sender: Acceptor. (Received p1b)
                 // Response to our Prepare (p1a). Carries already-accepted pvalues
                 // so we can compute pmax before starting Phase 2.
-                self.handle_promise_local(p1b, from, out);
+                self.handle_p1b_promise_local(p1b, from, out);
             }
             // Commander
             GenericMsg::Accepted(p2b) => {
                 // Receiver: Leader. Sender: Acceptor. (Received p2b)
                 // Response to our Accept (p2a). Once a quorum reply,
                 // the slot is chosen and we broadcast Decide.
-                self.handle_accepted(p2b, from, out);
+                self.handle_p2b_accepted(p2b, from, out);
             }
             GenericMsg::HeartbeatReply(_heartbeat_reply) => {
                 // Receiver: Leader. Sender: Server.
@@ -1079,10 +997,10 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             // This server is acting as: Acceptor
             // ---------------------------------------------------------------
             GenericMsg::Prepare(p1a) => {
-                self.handle_prepare(p1a, from, out)
+                self.handle_p1a_prepare(p1a, from, out)
             }
             GenericMsg::Accept(p2a) => {
-                self.handle_accept(p2a, from, out);
+                self.handle_p2a_accept(p2a, from, out);
             }
 
             // ---------------------------------------------------------------
@@ -1129,16 +1047,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 info!("[{}] Server: Heartbeat from {}", self.address, from);
                 if let Some(ballot) = self.ballot_leader.as_ref() {
                     if heartbeat.ballot >= *ballot {
-                        warn!(
-                            "[{}] T14TRACE heartbeat_transition old_ballot={:?} hb_ballot={:?} from={} active_before={} slot_in={} slot_out={}",
-                            self.address,
-                            ballot,
-                            heartbeat.ballot,
-                            from,
-                            self.active,
-                            self.slot_in,
-                            self.slot_out
-                        );
+                        
                         // EXPERIMENTAL: aggressively clear local scout/commander state on
                         // demotion to reduce stale retries from old ballots.
                         // Drop stale leader-side in-flight work on demotion; otherwise
@@ -1170,15 +1079,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             ballot: heartbeat.ballot.clone(),
                             executed_through: self.slot_out.saturating_sub(1),
                         }));
-                        warn!(
-                            "[{}] T14TRACE heartbeat_transition_done new_ballot={:?} active_after={} slot_in={} slot_out={} heartbeat_received={}",
-                            self.address,
-                            self.ballot_leader,
-                            self.active,
-                            self.slot_in,
-                            self.slot_out,
-                            self.leader_heartbeat_received
-                        );
+                        
                         self.arm_heartbeat_check(out, heartbeat.ballot.clone());
                         // HeartbeatCheckTimer is periodic and re-armed only in on_timer.
                         // Re-arming here would accumulate duplicate timers and trigger
@@ -1228,42 +1129,19 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             }
             TimerMsg::HeartbeatCheckTimer(timer) => {
                 let current_ballot = self.ballot_leader.clone().unwrap();
-                warn!(
-                    "[{}] T14TRACE hb_check_fire timer_ballot={:?} current_ballot={:?} active={} leader_heartbeat_received={} slot_in={} slot_out={}",
-                    self.address,
-                    timer.ballot,
-                    current_ballot,
-                    self.active,
-                    self.leader_heartbeat_received,
-                    self.slot_in,
-                    self.slot_out
-                );
-
+                
                 // Heartbeat checks are only meaningful while following.
                 if self.active {
-                    warn!("[{}] T14TRACE hb_check_skip reason=active", self.address);
                     return;
                 }
 
                 if timer.ballot != current_ballot {
                     // TODO: Come back to this; can't a leader work on multiple ballots at the same time?
                     //self.arm_heartbeat_check(out, current_ballot);
-                    warn!(
-                        "[{}] T14TRACE hb_check_skip reason=stale timer_ballot={:?} current_ballot={:?}",
-                        self.address,
-                        timer.ballot,
-                        current_ballot
-                    );
                     return;
                 }
 
                 let saw_heartbeat = std::mem::replace(&mut self.leader_heartbeat_received, false);
-                warn!(
-                    "[{}] T14TRACE hb_check_consume saw_heartbeat={} ballot={:?}",
-                    self.address,
-                    saw_heartbeat,
-                    self.ballot_leader
-                );
 
                 if !saw_heartbeat {
                     let old_ballot = self.ballot_leader.clone().unwrap();
@@ -1273,12 +1151,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     });
                     // Entering election mode: clear stale forwarding hint to old leader.
                     self.active_leader_ballot = None;
-                    warn!(
-                        "[{}] T14TRACE hb_check_timeout transition=increment_ballot old_ballot={:?} new_ballot={:?}",
-                        self.address,
-                        old_ballot,
-                        self.ballot_leader
-                    );
+                    
                     self.spawn_scout(out);
                 }
 
@@ -1305,7 +1178,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             server,
                             p1a,
                             GenericMsg::Prepare,
-                            Self::handle_prepare,
+                            Self::handle_p1a_prepare,
                             out,
                         );
                     }
@@ -1345,7 +1218,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                             server,
                             p2a,
                             GenericMsg::Accept,
-                            Self::handle_accept,
+                            Self::handle_p2a_accept,
                             out,
                         );
                     }
