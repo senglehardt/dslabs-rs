@@ -11,13 +11,13 @@ pub struct ClientTimer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeartbeatCheckTimer {
-    
-};
+    pub ballot: crate::Ballot,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeartbeatTimer {
-    
-};
+    pub ballot: crate::Ballot,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned + Ord"))]
