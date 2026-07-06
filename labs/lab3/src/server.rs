@@ -372,7 +372,13 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     None => self.leaders.iter().cloned().collect(),
                 };
                 for leader in targets {
-                    out.send(leader, GenericMsg::Propose(Propose { slot, command: command.clone() }));
+                    self.dispatch_local_or_send(
+                        leader,
+                        Propose { slot, command: command.clone() },
+                        GenericMsg::Propose,
+                        Self::handle_propose_local,
+                        out,
+                    );
                 }
             }
 
@@ -452,30 +458,32 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         */
     }
 
-    // Shared Leader-side handling for Propose so callers can execute it locally
-    // without routing through the network stack.
-    pub fn handle_propose_local(&mut self, propose: Propose<A::Command>, from: Address, out: &mut Out<Self>) {
-        if !self.active {
-            return;
-        }
+    pub fn handle_prepare(&mut self, p1a: P1a, from: Address, out: &mut Out<Self>) {
+        // Receiver: Acceptor. Sender: Leader. (Received p1a)
+        // Leader is claiming ballot `prepare.ballot`.
+        // Reply with Promise (p1b) if ballot > our current promise.
+        info!("[{}] Acceptor: Received Prepare (p1a) from {}", self.address, from);
 
-        info!(
-            "[{}] Leader: Propose (slot {}) from {}",
-            self.address, propose.slot, from
-        );
-
-        if !self.leader_proposals.contains_key(&propose.slot) {
-            self.leader_proposals.insert(propose.slot, propose.command.clone());
-
-            if self.active {
-                // Spawn commander - broadcast Accepted(P2b) to all acceptors
-                self.spawn_commander(
-                    &propose.slot,
-                    &propose.command,
-                    out,
-                );
+        if let Some(ballot) = self.ballot_acceptor.clone() {
+            if p1a.ballot > ballot {
+                self.ballot_acceptor = Some(p1a.ballot);  // acceptor adopts b as its first ballot
             }
+        } else {
+            self.ballot_acceptor = Some(p1a.ballot);  // acceptor adopts b as its first ballot
         }
+
+        let p1b = P1b {
+            scout_sequence_num: p1a.scout_sequence_num,
+            ballot: self.ballot_acceptor.clone().expect("acceptor ballet should always be some"),
+            accepted: self.accepted.clone(),
+        };
+        self.dispatch_local_or_send(
+            from,
+            p1b,
+            GenericMsg::Promise,
+            Self::handle_promise_local,
+            out,
+        )
     }
 
     pub fn handle_promise_local(&mut self, mut p1b: P1b<A::Command>, from: Address, out: &mut Out<Self>) {
@@ -530,6 +538,32 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     // Scout and leader are colocated; handle preemption locally.
                     self.handle_preempted_local(preempted, self.address.clone(), out);
                 }
+            }
+        }
+    }
+
+    // Shared Leader-side handling for Propose so callers can execute it locally
+    // without routing through the network stack.
+    pub fn handle_propose_local(&mut self, propose: Propose<A::Command>, from: Address, out: &mut Out<Self>) {
+        if !self.active {
+            return;
+        }
+
+        info!(
+            "[{}] Leader: Propose (slot {}) from {}",
+            self.address, propose.slot, from
+        );
+
+        if !self.leader_proposals.contains_key(&propose.slot) {
+            self.leader_proposals.insert(propose.slot, propose.command.clone());
+
+            if self.active {
+                // Spawn commander - broadcast Accepted(P2b) to all acceptors
+                self.spawn_commander(
+                    &propose.slot,
+                    &propose.command,
+                    out,
+                );
             }
         }
     }
@@ -592,34 +626,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 );
             }
         }
-    }
-
-    pub fn handle_prepare(&mut self, p1a: P1a, from: Address, out: &mut Out<Self>) {
-        // Receiver: Acceptor. Sender: Leader. (Received p1a)
-        // Leader is claiming ballot `prepare.ballot`.
-        // Reply with Promise (p1b) if ballot > our current promise.
-        info!("[{}] Acceptor: Received Prepare (p1a) from {}", self.address, from);
-
-        if let Some(ballot) = self.ballot_acceptor.clone() {
-            if p1a.ballot > ballot {
-                self.ballot_acceptor = Some(p1a.ballot);  // acceptor adopts b as its first ballot
-            }
-        } else {
-            self.ballot_acceptor = Some(p1a.ballot);  // acceptor adopts b as its first ballot
-        }
-
-        let p1b = P1b {
-            scout_sequence_num: p1a.scout_sequence_num,
-            ballot: self.ballot_acceptor.clone().expect("acceptor ballet should always be some"),
-            accepted: self.accepted.clone(),
-        };
-        self.dispatch_local_or_send(
-            from,
-            p1b,
-            GenericMsg::Promise,
-            Self::handle_promise_local,
-            out,
-        )
     }
 
     pub fn handle_decide(&mut self, decide: Decide<A::Command>, from: Address, out: &mut Out<Self>) {
