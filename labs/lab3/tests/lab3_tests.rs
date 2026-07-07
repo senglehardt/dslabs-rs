@@ -21,13 +21,16 @@ use std::time::{Duration, Instant};
 
 use checker::search_state::{NodeBox, SearchState};
 use checker::{
-    KvCommand, KvResult, SearchConfig, SearchStrategy, StatePredicate, assert_no_violation,
-    run_search,
+    KvCommand, KvResult, SearchConfig, SearchEventPolicy, SearchResult, SearchStrategy,
+    StatePredicate, assert_no_violation, run_search,
 };
 use framework::{Address, Client, Node, Out};
 use lab3::{AMOCommand, Msg, PaxosClient, PaxosLogSlotStatus, PaxosServer, TimerMsg};
 use runner::{client_bridge::ClientBridge, network::Network, run_state::RunState};
 use serde_json;
+
+const SEARCH_SHORT_LIMIT: Duration = Duration::from_secs(15);
+const SEARCH_MEDIUM_LIMIT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -54,6 +57,145 @@ fn make_run_state(n: usize) -> (RunState, Network, Vec<Address>) {
         );
     }
     (rs, net, servers)
+}
+
+fn with_server<T>(rs: &RunState, addr: &Address, f: impl FnOnce(&PaxosServer) -> T) -> T {
+    rs.with_node::<PaxosServer, _>(addr, f)
+        .unwrap_or_else(|| panic!("server {:?} missing or wrong type", addr))
+}
+
+fn assert_markers_valid_stopped(rs: &RunState, servers: &[Address]) {
+    for s in servers {
+        let (nc, ne) = with_server(rs, s, |p| (p.first_non_cleared(), p.last_non_empty()));
+        assert!(nc >= 1, "{:?} returned invalid first_non_cleared={}", s, nc);
+        assert!(nc <= ne + 1, "{:?} returned nc={} > ne+1={}", s, nc, ne + 1);
+
+        let st_nc = with_server(rs, s, |p| p.status(nc));
+        assert_ne!(
+            st_nc,
+            PaxosLogSlotStatus::Cleared,
+            "{:?} returned nc={} but slot is Cleared",
+            s,
+            nc
+        );
+
+        if ne > 0 {
+            let st_ne = with_server(rs, s, |p| p.status(ne));
+            assert_ne!(
+                st_ne,
+                PaxosLogSlotStatus::Empty,
+                "{:?} returned ne={} but slot is Empty",
+                s,
+                ne
+            );
+        }
+
+        if nc > 1 {
+            let st_prev = with_server(rs, s, |p| p.status(nc - 1));
+            assert_eq!(
+                st_prev,
+                PaxosLogSlotStatus::Cleared,
+                "{:?} returned nc={} but previous slot not Cleared",
+                s,
+                nc
+            );
+        }
+
+        let st_next = with_server(rs, s, |p| p.status(ne + 1));
+        assert_eq!(
+            st_next,
+            PaxosLogSlotStatus::Empty,
+            "{:?} returned ne={} but next slot not Empty",
+            s,
+            ne
+        );
+    }
+}
+
+fn assert_logs_consistent_all_slots_stopped(rs: &RunState, servers: &[Address]) {
+    let max_ne = servers
+        .iter()
+        .map(|s| with_server(rs, s, |p| p.last_non_empty()))
+        .max()
+        .unwrap_or(0);
+
+    for slot in 1..=max_ne {
+        let mut chosen_cmd: Option<KvCommand> = None;
+
+        for s in servers {
+            let (nc, ne, status, cmd) = with_server(rs, s, |p| {
+                (
+                    p.first_non_cleared(),
+                    p.last_non_empty(),
+                    p.status(slot),
+                    p.command(slot),
+                )
+            });
+
+            if slot < nc {
+                assert_eq!(
+                    status,
+                    PaxosLogSlotStatus::Cleared,
+                    "{:?} slot {} should be Cleared because nc={}",
+                    s,
+                    slot,
+                    nc
+                );
+            }
+            if slot > ne {
+                assert_eq!(
+                    status,
+                    PaxosLogSlotStatus::Empty,
+                    "{:?} slot {} should be Empty because ne={}",
+                    s,
+                    slot,
+                    ne
+                );
+            }
+
+            match status {
+                PaxosLogSlotStatus::Empty | PaxosLogSlotStatus::Cleared => {
+                    assert!(
+                        cmd.is_none(),
+                        "{:?} slot {} has {:?} but non-null command {:?}",
+                        s,
+                        slot,
+                        status,
+                        cmd
+                    );
+                }
+                PaxosLogSlotStatus::Accepted | PaxosLogSlotStatus::Chosen => {
+                    assert!(
+                        cmd.is_some(),
+                        "{:?} slot {} has {:?} but null command",
+                        s,
+                        slot,
+                        status
+                    );
+                }
+            }
+
+            if status == PaxosLogSlotStatus::Chosen {
+                let c = cmd.expect("chosen slot must have command");
+                if let Some(prev) = &chosen_cmd {
+                    assert_eq!(
+                        *prev, c,
+                        "Two different commands chosen at slot {}", slot
+                    );
+                } else {
+                    chosen_cmd = Some(c);
+                }
+            }
+        }
+    }
+}
+
+fn assert_append_tokens_once(actual: &str, tokens: &[String]) {
+    for token in tokens {
+        let needle = format!("[{}]", token);
+        let count = actual.matches(&needle).count();
+        assert_eq!(count, 1, "Token {} appears {} times", token, count);
+    }
 }
 
 /// Serialize a KvCommand into a `Msg::PaxosRequest` JSON with AMO wrapper.
@@ -143,6 +285,34 @@ fn make_search_state(n_servers: usize, n_clients: usize) -> SearchState {
             )),
         ));
     }
+    SearchState::new(nodes)
+}
+
+/// Build a `SearchState` with `n_servers` PaxosServers and explicit per-client
+/// workloads. `client_workloads[i]` is used for client `i + 1`.
+fn make_search_state_with_workloads(
+    n_servers: usize,
+    client_workloads: Vec<Vec<(KvCommand, Option<KvResult>)>>,
+) -> SearchState {
+    let servers: Vec<Address> = (1..=n_servers).map(server_addr).collect();
+    let mut nodes: Vec<(Address, NodeBox)> = servers
+        .iter()
+        .map(|a| {
+            (
+                a.clone(),
+                NodeBox::new(PaxosServer::new_kv(a.clone(), servers.clone())),
+            )
+        })
+        .collect();
+
+    for (i, workload) in client_workloads.into_iter().enumerate() {
+        let addr = client_addr(i + 1);
+        nodes.push((
+            addr.clone(),
+            NodeBox::new(SearchPaxosClient::new(addr, servers.clone(), workload)),
+        ));
+    }
+
     SearchState::new(nodes)
 }
 
@@ -308,6 +478,75 @@ macro_rules! assert_goal_found {
     };
 }
 
+fn violation_state(result: SearchResult, expected_invariant: &str) -> SearchState {
+    match result {
+        SearchResult::InvariantViolation {
+            violated_invariant,
+            mut trace,
+        } => {
+            assert_eq!(
+                violated_invariant, expected_invariant,
+                "Expected violation of {}, got {}",
+                expected_invariant, violated_invariant
+            );
+            trace
+                .pop()
+                .map(|(_, s)| s)
+                .expect("invariant violation trace should include at least one state")
+        }
+        SearchResult::Exhausted { states_explored } => {
+            panic!(
+                "Expected invariant violation of {}, but search exhausted after {} states",
+                expected_invariant, states_explored
+            );
+        }
+    }
+}
+
+fn violation_or(result: SearchResult, fallback: SearchState) -> SearchState {
+    match result {
+        SearchResult::InvariantViolation { mut trace, .. } => trace
+            .pop()
+            .map(|(_, s)| s)
+            .expect("invariant violation trace should include at least one state"),
+        SearchResult::Exhausted { .. } => fallback,
+    }
+}
+
+fn clients_done() -> StatePredicate<SearchState> {
+    StatePredicate::new("clients done", |s: &SearchState| {
+        s.nodes.values().all(|node| {
+            node.as_any()
+                .downcast_ref::<SearchPaxosClient>()
+                .map_or(true, |c| c.done)
+        })
+    })
+}
+
+fn any_non_empty_slot(slot: u64) -> StatePredicate<SearchState> {
+    StatePredicate::new("any non-empty slot", move |state: &SearchState| {
+        state.nodes.values().any(|node_box| {
+            node_box
+                .as_any()
+                .downcast_ref::<PaxosServer>()
+                .is_some_and(|server| server.status(slot) != PaxosLogSlotStatus::Empty)
+        })
+    })
+}
+
+fn partition_event_policy(group: &[Address]) -> SearchEventPolicy {
+    let mut policy = SearchEventPolicy::new();
+    policy.network_active(false);
+    for from in group {
+        for to in group {
+            if from != to {
+                policy.link_active(from.clone(), to.clone(), true);
+            }
+        }
+    }
+    policy
+}
+
 // ---------------------------------------------------------------------------
 // Invariants
 // ---------------------------------------------------------------------------
@@ -421,6 +660,13 @@ fn test01_client_blocks_without_servers() {
 // ---------------------------------------------------------------------------
 fn test02_basic() {
     let (mut rs, net, servers) = make_run_state(3);
+
+    for s in &servers {
+        let (nc, ne) = with_server(&rs, s, |p| (p.first_non_cleared(), p.last_non_empty()));
+        assert_eq!(nc, 1, "initial first_non_cleared should be 1 on {:?}", s);
+        assert_eq!(ne, 0, "initial last_non_empty should be 0 on {:?}", s);
+    }
+
     rs.start();
 
     let bridge = ClientBridge::new(net.clone(), client_addr(1));
@@ -451,19 +697,32 @@ fn test02_basic() {
         "GET should return 'bar'"
     );
 
-    // A majority of servers should have non-empty logs after 2 commands
-    let majority_threshold = (servers.len() + 1) / 2;
-    let non_empty_count = servers
-        .iter()
-        .filter(|_a| {
-            // We can't inspect live node state directly; this is validated by
-            // the model-checker tests (test20+). The live test just checks progress.
-            true
-        })
-        .count();
-    assert!(non_empty_count >= majority_threshold);
-
     rs.stop();
+
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
+
+    let majority_threshold = servers.len() / 2 + 1;
+    let num_logs_full = servers
+        .iter()
+        .filter(|s| with_server(&rs, s, |p| p.last_non_empty()) >= 2)
+        .count();
+    assert!(
+        num_logs_full >= majority_threshold,
+        "expected >= {} servers with full log, got {}",
+        majority_threshold,
+        num_logs_full
+    );
+
+    for slot in 1..=2 {
+        let seen = servers.iter().any(|s| {
+            with_server(&rs, s, |p| {
+                let st = p.status(slot);
+                st == PaxosLogSlotStatus::Chosen || st == PaxosLogSlotStatus::Cleared
+            })
+        });
+        assert!(seen, "expected at least one chosen/cleared entry for slot {}", slot);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -513,6 +772,8 @@ fn test03_no_partition() {
     assert_eq!(r, KvResult::Value(Some("baz".into())));
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +809,8 @@ fn test04_progress_in_majority() {
     assert_eq!(r, KvResult::Ok);
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +899,18 @@ fn test06_progress_after_heal() {
     let result = bridge.recv_timeout(Duration::from_secs(4));
     assert!(result.is_some(), "Should complete after healing partition");
 
+    let read_back = send_and_await(
+        &bridge,
+        &servers,
+        2,
+        KvCommand::Get { key: "foo".into() },
+        Duration::from_secs(4),
+    );
+    assert_eq!(read_back, KvResult::Value(Some("bar".into())));
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +962,8 @@ fn test07_server_switches_partitions() {
     assert_eq!(r, KvResult::Value(Some("bar".into())));
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -747,7 +1023,29 @@ fn test08_synchronous_clients() {
         h.join().expect("client thread panicked");
     }
 
+    let probes: Vec<KvResult> = (1..=3)
+        .map(|i| {
+            let b = ClientBridge::new(net.clone(), client_addr(10_000 + i));
+            send_and_await(
+                &b,
+                &servers,
+                1,
+                KvCommand::Get {
+                    key: "shared".into(),
+                },
+                Duration::from_secs(6),
+            )
+        })
+        .collect();
+    assert!(
+        probes.windows(2).all(|w| w[0] == w[1]),
+        "all probe clients should observe the same final value: {:?}",
+        probes
+    );
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -774,7 +1072,7 @@ fn test09_concurrent_appends() {
                     round as u64 + 1,
                     KvCommand::Append {
                         key: "counter".into(),
-                        value: format!("{}", i),
+                        value: format!("[{}:{}]", i, round),
                     },
                     timeout,
                 );
@@ -794,7 +1092,28 @@ fn test09_concurrent_appends() {
         h.join().expect("client thread panicked");
     }
 
+    let probe = ClientBridge::new(net.clone(), client_addr(20_000));
+    let final_counter = send_and_await(
+        &probe,
+        &servers,
+        1,
+        KvCommand::Get {
+            key: "counter".into(),
+        },
+        Duration::from_secs(8),
+    );
+    let payload = match final_counter {
+        KvResult::Value(Some(v)) => v,
+        other => panic!("Expected counter value, got {:?}", other),
+    };
+    let expected: Vec<String> = (1..=n_clients)
+        .flat_map(|i| (0..n_rounds).map(move |r| format!("{}:{}", i, r)))
+        .collect();
+    assert_append_tokens_once(&payload, &expected);
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -836,15 +1155,19 @@ fn test10_message_count() {
         allowed,
         n_servers
     );
+
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
 // test11 — GC: first_non_cleared advances after many commands
 // Points: 15
 //
-// Java measures heap bytes via reflection. We check that first_non_cleared()
-// returns ≥ 1 (always valid) and verify progress — a correct implementation
-// must advance first_non_cleared past 1 after executing enough commands.
+// Java test11 uses heap-size reflection. Rust cannot do that directly in this
+// harness, so we assert the observable GC contract instead:
+//   1) each server advances first_non_cleared() beyond 1
+//   2) slots below first_non_cleared() are marked Cleared
 // ---------------------------------------------------------------------------
 fn test11_clears_memory() {
     let (mut rs, net, servers) = make_run_state(3);
@@ -873,10 +1196,34 @@ fn test11_clears_memory() {
 
     rs.stop();
 
-    // A correct implementation must have advanced first_non_cleared beyond 1.
-    // We can't access the live node state from here; this invariant is best
-    // checked via the model checker. For the live test we just verify progress.
-    // (Students get credit if the live test completes — GC is validated by test20+.)
+    for s in &servers {
+        let (nc, ne) = rs
+            .with_node::<PaxosServer, _>(s, |server| {
+                (server.first_non_cleared(), server.last_non_empty())
+            })
+            .unwrap_or_else(|| panic!("server {:?} missing or wrong type", s));
+
+        assert!(
+            nc > 1,
+            "Expected GC progress on {:?}: first_non_cleared={} (last_non_empty={})",
+            s,
+            nc,
+            ne
+        );
+
+        let cleared_prefix_ok = rs
+            .with_node::<PaxosServer, _>(s, |server| {
+                (1..nc).all(|slot| server.status(slot) == PaxosLogSlotStatus::Cleared)
+            })
+            .unwrap_or(false);
+
+        assert!(
+            cleared_prefix_ok,
+            "Expected slots [1, {}) to be Cleared on {:?}",
+            nc,
+            s
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +1260,8 @@ fn test12_basic_unreliable() {
     assert_eq!(r2, KvResult::Value(Some("bar".into())));
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1299,8 @@ fn test13_simple_put_get_unreliable() {
     assert_eq!(r, KvResult::Value(Some("bar".into())));
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,7 +1353,29 @@ fn test14_synchronous_clients_unreliable() {
         h.join().expect("client thread panicked");
     }
 
+    let probes: Vec<KvResult> = (1..=3)
+        .map(|i| {
+            let b = ClientBridge::new(net.clone(), client_addr(30_000 + i));
+            send_and_await(
+                &b,
+                &servers,
+                1,
+                KvCommand::Get {
+                    key: "shared".into(),
+                },
+                Duration::from_secs(8),
+            )
+        })
+        .collect();
+    assert!(
+        probes.windows(2).all(|w| w[0] == w[1]),
+        "all probe clients should observe the same final value: {:?}",
+        probes
+    );
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,7 +1403,7 @@ fn test15_concurrent_appends_unreliable() {
                     round as u64 + 1,
                     KvCommand::Append {
                         key: "ctr".into(),
-                        value: format!("{}", i),
+                        value: format!("[{}:{}]", i, round),
                     },
                     timeout,
                 );
@@ -1050,7 +1423,26 @@ fn test15_concurrent_appends_unreliable() {
         h.join().expect("client thread panicked");
     }
 
+    let probe = ClientBridge::new(net.clone(), client_addr(40_000));
+    let final_ctr = send_and_await(
+        &probe,
+        &servers,
+        1,
+        KvCommand::Get { key: "ctr".into() },
+        Duration::from_secs(12),
+    );
+    let payload = match final_ctr {
+        KvResult::Value(Some(v)) => v,
+        other => panic!("Expected ctr value, got {:?}", other),
+    };
+    let expected: Vec<String> = (1..=n_clients)
+        .flat_map(|i| (0..n_rounds).map(move |r| format!("{}:{}", i, r)))
+        .collect();
+    assert_append_tokens_once(&payload, &expected);
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,14 +1483,13 @@ fn test16_tolerates_holes() {
                 while !stop_clone.load(Ordering::Relaxed) {
                     let key = format!("t{}k{}", t, seq);
                     let val = format!("t{}v{}", t, seq);
-                    // Use a generous timeout — partition may cause delays.
-                    let _ = send_and_await(
-                        &bridge,
-                        &servers_clone,
-                        seq,
-                        KvCommand::Put { key, value: val },
-                        Duration::from_secs(15),
-                    );
+                    // Java's worker-driven load here is best-effort during churn;
+                    // avoid panicking on per-command timeout.
+                    let req = make_request_json(bridge.addr(), seq, KvCommand::Put { key, value: val });
+                    for s in &servers_clone {
+                        bridge.send(s.clone(), req.clone());
+                    }
+                    let _ = bridge.recv_timeout(Duration::from_millis(250));
                     seq += 1;
                 }
             })
@@ -1123,7 +1514,23 @@ fn test16_tolerates_holes() {
         h.join().expect("client thread panicked");
     }
 
+    // Explicitly verify progress after healing the partition.
+    let probe = ClientBridge::new(net.clone(), client_addr(1700));
+    let r = send_and_await(
+        &probe,
+        &servers,
+        1,
+        KvCommand::Put {
+            key: "post_heal".into(),
+            value: "ok".into(),
+        },
+        Duration::from_secs(8),
+    );
+    assert_eq!(r, KvResult::Ok);
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1594,8 @@ fn test17_constant_repartition() {
     );
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1241,6 +1650,8 @@ fn test18_constant_repartition_unreliable() {
     assert_eq!(r, KvResult::Ok);
 
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,7 +1716,27 @@ fn test19_repartition_full_throughput() {
         h.join().expect("client panicked");
     }
 
+    // Java-style post-churn check: run a fresh batch to ensure no deadlock.
+    for i in 1..=2usize {
+        let bridge = ClientBridge::new(net.clone(), client_addr(i + 910));
+        for round in 1..=10u64 {
+            let r = send_and_await(
+                &bridge,
+                &servers,
+                round,
+                KvCommand::Append {
+                    key: format!("extra{}", i),
+                    value: format!("[{}:{}]", i, round),
+                },
+                Duration::from_secs(10),
+            );
+            assert_eq!(r, KvResult::Ok);
+        }
+    }
+
     rs.stop();
+    assert_markers_valid_stopped(&rs, &servers);
+    assert_logs_consistent_all_slots_stopped(&rs, &servers);
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,24 +1744,43 @@ fn test19_repartition_full_throughput() {
 // Points: 20
 // ---------------------------------------------------------------------------
 fn test20_basic_search() {
+    let initial = make_search_state(3, 1);
+
+    // Java-style phase 1: find a state where progress occurs (NONE_DECIDED violated).
+    let decided_state = violation_state(
+        run_search(SearchConfig {
+            initial: initial.clone(),
+            invariants: vec![none_decided()],
+            max_depth: Some(12),
+            strategy: SearchStrategy::Bfs,
+            prune: vec![],
+            max_time: Some(SEARCH_SHORT_LIMIT),
+            event_policy: None,
+        }),
+        "NONE_DECIDED",
+    );
+
+    // Java-style phase 2: from that state, validate safety with prune-on-done.
     let result = run_search(SearchConfig {
-        initial: make_search_state(3, 1),
+        initial: decided_state.clone(),
         invariants: vec![logs_consistent(), markers_valid(), results_ok()],
         max_depth: Some(12),
         strategy: SearchStrategy::Bfs,
-        prune: vec![],
-        max_time: None,
+        prune: vec![clients_done()],
+        max_time: Some(SEARCH_MEDIUM_LIMIT),
+        event_policy: None,
     });
     assert_no_violation!(result);
 
-    // Liveness: verify all clients can finish within the search depth.
+    // Java-style phase 3: liveness from the progressed state.
     let liveness = run_search(SearchConfig {
-        initial: make_search_state(3, 1),
+        initial: decided_state,
         invariants: vec![clients_not_yet_done()],
         max_depth: Some(12),
         strategy: SearchStrategy::Bfs,
         prune: vec![],
-        max_time: None,
+        max_time: Some(SEARCH_MEDIUM_LIMIT),
+        event_policy: None,
     });
     assert_goal_found!(liveness);
 }
@@ -1370,7 +1820,8 @@ fn test21_no_progress_in_minority_search() {
         max_depth: Some(14),
         strategy: SearchStrategy::Bfs,
         prune: vec![],
-        max_time: None,
+        max_time: Some(SEARCH_MEDIUM_LIMIT),
+        event_policy: None,
     });
     assert_no_violation!(result);
 }
@@ -1380,43 +1831,216 @@ fn test21_no_progress_in_minority_search() {
 // Points: 30
 // ---------------------------------------------------------------------------
 fn test22_two_clients_search() {
-    let result = run_search(SearchConfig {
-        initial: make_search_state(3, 2),
-        invariants: vec![logs_consistent(), markers_valid(), results_ok()],
-        max_depth: Some(14),
-        strategy: SearchStrategy::Bfs,
-        prune: vec![],
-        max_time: None,
-    });
-    assert_no_violation!(result);
+    const TEST22_PHASE_LIMIT: Duration = Duration::from_secs(12);
 
-    // Liveness: verify all clients can finish within the search depth.
-    let liveness = run_search(SearchConfig {
-        initial: make_search_state(3, 2),
+    // Match Java test22 workload shape more closely: one append command per client.
+    let initial = make_search_state_with_workloads(
+        3,
+        vec![
+            vec![(
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "X".into(),
+                },
+                Some(KvResult::Ok),
+            )],
+            vec![(
+                KvCommand::Append {
+                    key: "foo".into(),
+                    value: "Y".into(),
+                },
+                Some(KvResult::Ok),
+            )],
+        ],
+    );
+    let s1 = server_addr(1);
+    let s2 = server_addr(2);
+    let s3 = server_addr(3);
+    let c1 = client_addr(1);
+    let c2 = client_addr(2);
+
+    let phase1_policy = partition_event_policy(&[s1.clone(), s2.clone(), c1.clone()]);
+
+    // Java-style phase 1: find a state where a decision has happened.
+    let first_decision_state = violation_or(
+        run_search(SearchConfig {
+            initial: initial.clone(),
+            invariants: vec![none_decided()],
+            max_depth: Some(14),
+            strategy: SearchStrategy::Bfs,
+            prune: vec![],
+            max_time: Some(TEST22_PHASE_LIMIT),
+            event_policy: Some(phase1_policy),
+        }),
+        initial.clone(),
+    );
+
+    // Java-style phase 2: in directed partitions, verify we can reach done.
+    let phase2_a_policy =
+        partition_event_policy(&[s1.clone(), s3.clone(), c1.clone(), c2.clone()]);
+    let liveness_a = run_search(SearchConfig {
+        initial: first_decision_state.clone(),
         invariants: vec![clients_not_yet_done()],
         max_depth: Some(14),
         strategy: SearchStrategy::Bfs,
         prune: vec![],
-        max_time: None,
+        max_time: Some(TEST22_PHASE_LIMIT),
+        event_policy: Some(phase2_a_policy.clone()),
     });
-    assert_goal_found!(liveness);
+    assert_goal_found!(liveness_a);
+
+    let phase2_b_policy =
+        partition_event_policy(&[s2.clone(), s3.clone(), c1.clone(), c2.clone()]);
+    let liveness_b = run_search(SearchConfig {
+        initial: first_decision_state.clone(),
+        invariants: vec![clients_not_yet_done()],
+        max_depth: Some(14),
+        strategy: SearchStrategy::Bfs,
+        prune: vec![],
+        max_time: Some(TEST22_PHASE_LIMIT),
+        event_policy: Some(phase2_b_policy.clone()),
+    });
+    assert_goal_found!(liveness_b);
+
+    // Java-style phase 3: safety checks in both directed partitions.
+    let result_a = run_search(SearchConfig {
+        initial: first_decision_state.clone(),
+        invariants: vec![logs_consistent(), markers_valid(), results_ok()],
+        max_depth: Some(14),
+        strategy: SearchStrategy::Bfs,
+        prune: vec![clients_done()],
+        max_time: Some(TEST22_PHASE_LIMIT),
+        event_policy: Some(phase2_a_policy),
+    });
+    assert_no_violation!(result_a);
+
+    let result_b = run_search(SearchConfig {
+        initial: first_decision_state,
+        invariants: vec![logs_consistent(), markers_valid(), results_ok()],
+        max_depth: Some(14),
+        strategy: SearchStrategy::Bfs,
+        prune: vec![clients_done()],
+        max_time: Some(TEST22_PHASE_LIMIT),
+        event_policy: Some(phase2_b_policy),
+    });
+    assert_no_violation!(result_b);
 }
 
 // ---------------------------------------------------------------------------
 // test23 — BFS: 5 servers, 2 clients, quorum checking
 // Points: 20
 //
-// Simplified from Java (which uses nodeActive/linkActive directed search).
-// We run a plain BFS with logs_consistent as the safety invariant.
+// Partially ported from Java's directed quorum-checking search.
+// We cannot exactly express node/link/timer controls yet, but we stage the
+// search: first reach a meaningful intermediate state, then validate safety.
 // ---------------------------------------------------------------------------
 fn test23_quorum_checking_search() {
+    let initial = make_search_state(5, 2);
+    let c1 = client_addr(1);
+    let c2 = client_addr(2);
+    let s1 = server_addr(1);
+    let s2 = server_addr(2);
+    let s3 = server_addr(3);
+    let s4 = server_addr(4);
+    let s5 = server_addr(5);
+
+    // Approximate Java's directed phase by restricting active links/nodes.
+    let mut phase1_policy = SearchEventPolicy::new();
+    phase1_policy
+        .network_active(false)
+        .node_active(c1.clone(), false)
+        .link_active(c1.clone(), s4.clone(), true)
+        .node_active(c2.clone(), false)
+        .link_active(c2.clone(), s5.clone(), true)
+        .node_active(s1.clone(), false)
+        .node_active(s5.clone(), false)
+        .deliver_timers_at(s1.clone(), false)
+        .deliver_timers_at(s5.clone(), false)
+        .deliver_timers_at(client_addr(2), false);
+
+    let c1_directed = violation_or(
+        run_search(SearchConfig {
+            initial: initial.clone(),
+            invariants: vec![any_non_empty_slot(1).negate()],
+            max_depth: Some(10),
+            strategy: SearchStrategy::Bfs,
+            prune: vec![],
+            max_time: Some(SEARCH_MEDIUM_LIMIT),
+            event_policy: Some(phase1_policy),
+        }),
+        initial.clone(),
+    );
+
+    // Phase 2 (closer to Java choreography): switch directed links to push
+    // alternate leader/client paths and reach another intermediate state.
+    let mut phase2_policy = SearchEventPolicy::new();
+    phase2_policy
+        .network_active(false)
+        .node_active(c1.clone(), false)
+        .node_active(c2.clone(), false)
+        .link_active(c2.clone(), s5.clone(), true)
+        .node_active(s4.clone(), false)
+        .node_active(s3.clone(), true)
+        .node_active(s1.clone(), true)
+        .node_active(s5.clone(), true)
+        .deliver_timers_at(s4.clone(), false)
+        .deliver_timers_at(s3.clone(), false)
+        .deliver_timers_at(c1.clone(), false);
+
+    let mut c2_directed = violation_or(
+        run_search(SearchConfig {
+            initial: c1_directed,
+            invariants: vec![any_non_empty_slot(1).negate()],
+            max_depth: Some(10),
+            strategy: SearchStrategy::Bfs,
+            prune: vec![],
+            max_time: Some(SEARCH_MEDIUM_LIMIT),
+            event_policy: Some(phase2_policy),
+        }),
+        initial.clone(),
+    );
+
+    // Java-like message choreography: temporarily drop pending messages, then
+    // selectively re-enable one sender's backlog.
+    c2_directed.drop_pending_messages();
+
+    let mut phase3_policy = SearchEventPolicy::new();
+    phase3_policy
+        .network_active(false)
+        .node_active(s5.clone(), false)
+        .node_active(s3.clone(), false)
+        .node_active(c2.clone(), false)
+        .link_active(s1.clone(), s2.clone(), false)
+        .link_active(s2.clone(), s1.clone(), false)
+        .deliver_timers_at(s5.clone(), false)
+        .deliver_timers_at(s3.clone(), false)
+        .deliver_timers_at(c2.clone(), false);
+
+    let mut c1_side = violation_or(
+        run_search(SearchConfig {
+            initial: c2_directed,
+            invariants: vec![any_non_empty_slot(1).negate()],
+            max_depth: Some(12),
+            strategy: SearchStrategy::Bfs,
+            prune: vec![],
+            max_time: Some(SEARCH_MEDIUM_LIMIT),
+            event_policy: Some(phase3_policy),
+        }),
+        initial,
+    );
+
+    // Re-add previously dropped messages from server 3, mirroring Java's
+    // undropMessagesFrom(server(3)).
+    c1_side.undrop_messages_from(&s3);
+
     let result = run_search(SearchConfig {
-        initial: make_search_state(5, 2),
-        invariants: vec![logs_consistent()],
+        initial: c1_side,
+        invariants: vec![logs_consistent(), markers_valid(), results_ok()],
         max_depth: Some(10),
         strategy: SearchStrategy::Bfs,
-        prune: vec![],
-        max_time: None,
+        prune: vec![clients_done()],
+        max_time: Some(SEARCH_MEDIUM_LIMIT),
+        event_policy: None,
     });
     assert_no_violation!(result);
 }
@@ -1426,13 +2050,28 @@ fn test23_quorum_checking_search() {
 // Points: 0 (bonus)
 // ---------------------------------------------------------------------------
 fn test24_logs_with_holes_search() {
+    let initial = make_search_state(3, 2);
+    let progressed = violation_or(
+        run_search(SearchConfig {
+            initial: initial.clone(),
+            invariants: vec![any_non_empty_slot(1).negate()],
+            max_depth: Some(12),
+            strategy: SearchStrategy::Bfs,
+            prune: vec![],
+            max_time: Some(SEARCH_SHORT_LIMIT),
+            event_policy: None,
+        }),
+        initial,
+    );
+
     let result = run_search(SearchConfig {
-        initial: make_search_state(3, 2),
+        initial: progressed,
         invariants: vec![logs_consistent(), markers_valid()],
         max_depth: Some(12),
         strategy: SearchStrategy::Bfs,
-        prune: vec![],
-        max_time: None,
+        prune: vec![clients_done()],
+        max_time: Some(SEARCH_MEDIUM_LIMIT),
+        event_policy: None,
     });
     assert_no_violation!(result);
 }
@@ -1447,8 +2086,9 @@ fn test25_three_server_random_search() {
         invariants: vec![logs_consistent(), results_ok()],
         max_depth: Some(1000),
         strategy: SearchStrategy::RandomDfs,
-        prune: vec![],
-        max_time: None,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(20)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 }
@@ -1463,8 +2103,9 @@ fn test26_five_server_random_search() {
         invariants: vec![logs_consistent(), results_ok()],
         max_depth: Some(1000),
         strategy: SearchStrategy::RandomDfs,
-        prune: vec![],
-        max_time: None,
+        prune: vec![clients_done()],
+        max_time: Some(Duration::from_secs(20)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 }
@@ -1528,6 +2169,7 @@ fn test27_singleton_paxos() {
         strategy: SearchStrategy::RandomDfs,
         prune: vec![],
         max_time: None,
+        event_policy: None,
     });
     assert_no_violation!(result);
 }

@@ -5,7 +5,10 @@
 //! with a human-readable trace on invariant violations.
 
 use crate::predicate::StatePredicate;
-use crate::search::{SearchResult, StepDescription, bfs, dfs, random_dfs};
+use crate::search::{
+    SearchEventPolicy, SearchResult, StepDescription, bfs_with_policy, dfs_with_policy,
+    random_dfs_with_policy,
+};
 use crate::search_state::SearchState;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
@@ -44,31 +47,36 @@ pub struct SearchConfig {
     /// When the deadline is reached, the search returns `Exhausted` with
     /// however many states were explored so far.
     pub max_time: Option<Duration>,
+    /// Optional event delivery policy for directed search.
+    pub event_policy: Option<SearchEventPolicy>,
 }
 
 /// Run a model-checking search with the given configuration.
 pub fn run_search(config: SearchConfig) -> SearchResult {
     match config.strategy {
-        SearchStrategy::Bfs => bfs(
+        SearchStrategy::Bfs => bfs_with_policy(
             config.initial,
             &config.invariants,
             &config.prune,
             config.max_depth,
             config.max_time,
+            config.event_policy.as_ref(),
         ),
-        SearchStrategy::Dfs => dfs(
+        SearchStrategy::Dfs => dfs_with_policy(
             config.initial,
             &config.invariants,
             &config.prune,
             config.max_depth,
             config.max_time,
+            config.event_policy.as_ref(),
         ),
-        SearchStrategy::RandomDfs => random_dfs(
+        SearchStrategy::RandomDfs => random_dfs_with_policy(
             config.initial,
             &config.invariants,
             &config.prune,
             config.max_depth,
             config.max_time,
+            config.event_policy.as_ref(),
         ),
     }
 }
@@ -293,6 +301,7 @@ mod tests {
             strategy: SearchStrategy::Bfs,
             prune: vec![],
             max_time: None,
+            event_policy: None,
         };
         let result = run_search(config);
         match result {
@@ -317,6 +326,7 @@ mod tests {
             strategy: SearchStrategy::Bfs,
             prune: vec![],
             max_time: None,
+            event_policy: None,
         };
         let result = run_search(config);
         match result {
@@ -343,6 +353,7 @@ mod tests {
             strategy: SearchStrategy::Dfs,
             prune: vec![],
             max_time: None,
+            event_policy: None,
         };
         let result = run_search(config);
         match result {
@@ -365,6 +376,7 @@ mod tests {
             strategy: SearchStrategy::Bfs,
             prune: vec![],
             max_time: None,
+            event_policy: None,
         };
         let result = run_search(config);
         // Should not panic
@@ -384,6 +396,7 @@ mod tests {
             strategy: SearchStrategy::Bfs,
             prune: vec![],
             max_time: None,
+            event_policy: None,
         };
         let result = run_search(config);
         assert_no_violation!(result);

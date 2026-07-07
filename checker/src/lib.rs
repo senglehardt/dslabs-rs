@@ -12,7 +12,10 @@ pub mod timer_queue;
 pub use timer_queue::{TimerEntry, TimerQueue};
 
 pub mod search;
-pub use search::{SearchResult, StepDescription, bfs, dfs, random_dfs};
+pub use search::{
+	SearchEventPolicy, SearchResult, StepDescription, bfs, bfs_with_policy, dfs,
+	dfs_with_policy, random_dfs, random_dfs_with_policy,
+};
 
 pub mod trace_minimizer;
 pub use trace_minimizer::{Step, minimize};

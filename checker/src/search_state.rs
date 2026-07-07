@@ -247,6 +247,7 @@ impl Debug for NodeBox {
 pub struct SearchState {
     pub nodes: BTreeMap<Address, NodeBox>,
     pub network: BTreeSet<SearchEnvelope>,
+    pub dropped_network: BTreeSet<SearchEnvelope>,
     pub timers: BTreeMap<Address, TimerQueue>,
 }
 
@@ -285,7 +286,74 @@ impl SearchState {
         SearchState {
             nodes: nodes_map,
             network,
+            dropped_network: BTreeSet::new(),
             timers,
+        }
+    }
+
+    /// Move all currently pending network messages into `dropped_network`.
+    ///
+    /// This mirrors Java's `dropPendingMessages()` helper used in directed
+    /// search choreography: the messages are ignored by successor generation
+    /// until they are explicitly restored with `undrop_messages_from`.
+    pub fn drop_pending_messages(&mut self) {
+        self.drop_messages_where(|_| true);
+    }
+
+    /// Move pending messages that satisfy `predicate` from `network` into
+    /// `dropped_network`.
+    ///
+    /// This allows Java-like selective message suppression during directed
+    /// model-checking phases.
+    pub fn drop_messages_where<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&SearchEnvelope) -> bool,
+    {
+        if self.network.is_empty() {
+            return;
+        }
+
+        let to_drop: Vec<SearchEnvelope> = self
+            .network
+            .iter()
+            .filter(|env| predicate(env))
+            .cloned()
+            .collect();
+
+        for env in to_drop {
+            self.network.remove(&env);
+            self.dropped_network.insert(env);
+        }
+    }
+
+    /// Restore previously dropped messages whose sender is `from` back into
+    /// the active network queue.
+    ///
+    /// Mirrors Java's `undropMessagesFrom(serverX)` helper.
+    pub fn undrop_messages_from(&mut self, from: &Address) {
+        self.undrop_messages_where(|env| env.0.from == *from);
+    }
+
+    /// Restore dropped messages that satisfy `predicate` from
+    /// `dropped_network` back into `network`.
+    pub fn undrop_messages_where<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&SearchEnvelope) -> bool,
+    {
+        if self.dropped_network.is_empty() {
+            return;
+        }
+
+        let restore: Vec<SearchEnvelope> = self
+            .dropped_network
+            .iter()
+            .filter(|env| predicate(env))
+            .cloned()
+            .collect();
+
+        for env in restore {
+            self.dropped_network.remove(&env);
+            self.network.insert(env);
         }
     }
 
@@ -563,6 +631,81 @@ mod tests {
 
         let successors = state.successors();
         assert_eq!(successors.len(), 1);
+    }
+
+    #[test]
+    fn test_drop_and_undrop_pending_messages() {
+        let node = TestNode {
+            id: 1,
+            pings_received: 0,
+        };
+        let addr = Address::new("n1");
+        let mut state = SearchState::new(vec![(addr.clone(), NodeBox::new(node))]);
+
+        let from_a = Address::new("a");
+        let from_b = Address::new("b");
+        let msg_a = SearchEnvelope(SerializedEnvelope {
+            from: from_a.clone(),
+            to: addr.clone(),
+            msg_json: serde_json::to_string(&TestMsg::Ping).unwrap(),
+        });
+        let msg_b = SearchEnvelope(SerializedEnvelope {
+            from: from_b.clone(),
+            to: addr,
+            msg_json: serde_json::to_string(&TestMsg::Ping).unwrap(),
+        });
+
+        state.network.insert(msg_a.clone());
+        state.network.insert(msg_b.clone());
+        assert_eq!(state.network.len(), 2);
+
+        state.drop_pending_messages();
+        assert!(state.network.is_empty());
+        assert_eq!(state.dropped_network.len(), 2);
+
+        state.undrop_messages_from(&from_a);
+        assert_eq!(state.network.len(), 1);
+        assert!(state.network.contains(&msg_a));
+        assert_eq!(state.dropped_network.len(), 1);
+        assert!(state.dropped_network.contains(&msg_b));
+    }
+
+    #[test]
+    fn test_drop_messages_where_selective() {
+        let node = TestNode {
+            id: 1,
+            pings_received: 0,
+        };
+        let addr = Address::new("n1");
+        let mut state = SearchState::new(vec![(addr.clone(), NodeBox::new(node))]);
+
+        let from_a = Address::new("a");
+        let from_b = Address::new("b");
+        let msg_a = SearchEnvelope(SerializedEnvelope {
+            from: from_a.clone(),
+            to: addr.clone(),
+            msg_json: serde_json::to_string(&TestMsg::Ping).unwrap(),
+        });
+        let msg_b = SearchEnvelope(SerializedEnvelope {
+            from: from_b,
+            to: addr,
+            msg_json: serde_json::to_string(&TestMsg::Ping).unwrap(),
+        });
+
+        state.network.insert(msg_a.clone());
+        state.network.insert(msg_b.clone());
+
+        state.drop_messages_where(|env| env.0.from == from_a);
+        assert_eq!(state.network.len(), 1);
+        assert!(state.network.contains(&msg_b));
+        assert_eq!(state.dropped_network.len(), 1);
+        assert!(state.dropped_network.contains(&msg_a));
+
+        state.undrop_messages_where(|env| env.0.from == Address::new("a"));
+        assert_eq!(state.network.len(), 2);
+        assert!(state.network.contains(&msg_a));
+        assert!(state.network.contains(&msg_b));
+        assert!(state.dropped_network.is_empty());
     }
 
     #[test]

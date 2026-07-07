@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -91,6 +92,9 @@ pub trait AnyNode: Send {
         addr: &Address,
         timer_heap: &mut TimerHeap,
     );
+
+    /// Expose the concrete node for read-only downcasting in tests/tools.
+    fn as_any(&self) -> &dyn Any;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +222,10 @@ impl<N: Node + Send + 'static> AnyNode for NodeRunner<N> {
             }
         }
         self.drain_outputs(&mut out, net, addr, Some(timer_heap));
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        &self.node
     }
 }
 
@@ -412,6 +420,27 @@ impl RunState {
     /// Returns `true` if nodes are currently running.
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// Inspect a registered node by address and concrete type.
+    ///
+    /// This method is intended for tests and diagnostics. It requires the run
+    /// to be stopped so nodes are resident in `registered` rather than active
+    /// on worker threads.
+    pub fn with_node<N: 'static, R>(
+        &self,
+        addr: &Address,
+        f: impl FnOnce(&N) -> R,
+    ) -> Option<R> {
+        assert!(
+            !self.running,
+            "with_node() requires RunState to be stopped"
+        );
+
+        self.registered
+            .iter()
+            .find(|r| &r.addr == addr)
+            .and_then(|r| r.node.as_any().downcast_ref::<N>().map(f))
     }
 
     /// Remove a running node: deregister its inbox from the network and join its

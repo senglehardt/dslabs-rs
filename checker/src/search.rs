@@ -5,7 +5,7 @@
 //! at each visited state.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,114 @@ pub enum StepDescription {
     Initial,
 }
 
+/// Search-time event delivery policy.
+///
+/// Mirrors the Java harness controls used by directed searches:
+/// - global network on/off
+/// - per-link / per-sender / per-receiver message delivery
+/// - global/per-node timer delivery
+#[derive(Clone, Debug)]
+pub struct SearchEventPolicy {
+    network_active: bool,
+    default_deliver_timers: bool,
+    link_active: BTreeMap<(Address, Address), bool>,
+    sender_active: BTreeMap<Address, bool>,
+    receiver_active: BTreeMap<Address, bool>,
+    timers_active: BTreeMap<Address, bool>,
+}
+
+impl Default for SearchEventPolicy {
+    fn default() -> Self {
+        Self {
+            network_active: true,
+            default_deliver_timers: true,
+            link_active: BTreeMap::new(),
+            sender_active: BTreeMap::new(),
+            receiver_active: BTreeMap::new(),
+            timers_active: BTreeMap::new(),
+        }
+    }
+}
+
+impl SearchEventPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn network_active(&mut self, active: bool) -> &mut Self {
+        self.network_active = active;
+        self
+    }
+
+    pub fn link_active(&mut self, from: Address, to: Address, active: bool) -> &mut Self {
+        self.link_active.insert((from, to), active);
+        self
+    }
+
+    pub fn sender_active(&mut self, from: Address, active: bool) -> &mut Self {
+        self.sender_active.insert(from, active);
+        self
+    }
+
+    pub fn receiver_active(&mut self, to: Address, active: bool) -> &mut Self {
+        self.receiver_active.insert(to, active);
+        self
+    }
+
+    pub fn node_active(&mut self, node: Address, active: bool) -> &mut Self {
+        self.sender_active.insert(node.clone(), active);
+        self.receiver_active.insert(node, active);
+        self
+    }
+
+    pub fn deliver_timers(&mut self, active: bool) -> &mut Self {
+        self.default_deliver_timers = active;
+        self
+    }
+
+    pub fn deliver_timers_at(&mut self, node: Address, active: bool) -> &mut Self {
+        self.timers_active.insert(node, active);
+        self
+    }
+
+    pub fn reset_network(&mut self) -> &mut Self {
+        self.network_active = true;
+        self.link_active.clear();
+        self.sender_active.clear();
+        self.receiver_active.clear();
+        self
+    }
+
+    pub fn clear_deliver_timers(&mut self) -> &mut Self {
+        self.default_deliver_timers = true;
+        self.timers_active.clear();
+        self
+    }
+
+    pub fn should_deliver_message(&self, from: &Address, to: &Address) -> bool {
+        if from == to {
+            return true;
+        }
+        if let Some(active) = self.link_active.get(&(from.clone(), to.clone())) {
+            return *active;
+        }
+        if let Some(active) = self.sender_active.get(from) {
+            return *active;
+        }
+        if let Some(active) = self.receiver_active.get(to) {
+            return *active;
+        }
+        self.network_active
+    }
+
+    pub fn should_fire_timer(&self, node: &Address) -> bool {
+        self.timers_active
+            .get(node)
+            .copied()
+            .unwrap_or(self.default_deliver_timers)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SearchResult
 // ---------------------------------------------------------------------------
@@ -63,6 +171,13 @@ impl SearchState {
     /// [`StepDescription`] for each successor describing what event caused
     /// the transition.
     pub fn successors_with_steps(&self) -> Vec<(StepDescription, SearchState)> {
+        self.successors_with_steps_with_policy(None)
+    }
+
+    pub fn successors_with_steps_with_policy(
+        &self,
+        policy: Option<&SearchEventPolicy>,
+    ) -> Vec<(StepDescription, SearchState)> {
         use crate::search_state::AnyOut;
 
         let mut succs = Vec::new();
@@ -70,6 +185,11 @@ impl SearchState {
         // 1. Deliver each message in the network
         for env_wrapper in &self.network {
             let env = &env_wrapper.0;
+            if let Some(pol) = policy {
+                if !pol.should_deliver_message(&env.from, &env.to) {
+                    continue;
+                }
+            }
             if self.nodes.contains_key(&env.to) {
                 let mut next_state = self.clone();
                 let target_node = next_state.nodes.get_mut(&env.to).unwrap();
@@ -112,6 +232,11 @@ impl SearchState {
 
         // 2. Fire each timer
         for (addr, node_timers) in &self.timers {
+            if let Some(pol) = policy {
+                if !pol.should_fire_timer(addr) {
+                    continue;
+                }
+            }
             for timer_entry in node_timers.fireable() {
                 if self.nodes.contains_key(addr) {
                     let mut next_state = self.clone();
@@ -200,12 +325,26 @@ pub fn bfs(
     max_depth: Option<usize>,
     max_time: Option<Duration>,
 ) -> SearchResult {
+    bfs_with_policy(initial, invariants, prune, max_depth, max_time, None)
+}
+
+pub fn bfs_with_policy(
+    initial: SearchState,
+    invariants: &[StatePredicate<SearchState>],
+    prune: &[StatePredicate<SearchState>],
+    max_depth: Option<usize>,
+    max_time: Option<Duration>,
+    event_policy: Option<&SearchEventPolicy>,
+) -> SearchResult {
     let deadline = max_time.map(|d| Instant::now() + d);
+    let initial_for_replay = initial.clone();
     let mut visited: HashSet<u64> = HashSet::new();
 
-    // BFS frontier: (state, trace_so_far)
-    let mut frontier: VecDeque<(SearchState, Vec<(StepDescription, SearchState)>)> =
-        VecDeque::new();
+    // Parent map stores only lineage metadata, not full SearchState payloads.
+    let mut parents: HashMap<u64, (u64, StepDescription)> = HashMap::new();
+
+    // BFS frontier keeps states that still need expansion.
+    let mut frontier: VecDeque<(SearchState, u64, usize)> = VecDeque::new();
 
     // Check initial state against invariants
     for inv in invariants {
@@ -219,11 +358,12 @@ pub fn bfs(
 
     let h = hash_state(&initial);
     visited.insert(h);
-    frontier.push_back((initial.clone(), vec![(StepDescription::Initial, initial)]));
+    parents.insert(h, (h, StepDescription::Initial));
+    frontier.push_back((initial, h, 0));
 
     let mut states_explored: usize = 1;
 
-    while let Some((state, trace)) = frontier.pop_front() {
+    while let Some((state, state_hash, depth)) = frontier.pop_front() {
         // Check wall-clock time limit.
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -234,7 +374,7 @@ pub fn bfs(
         // depth = number of steps taken from initial = trace.len() - 1
         // (trace includes the initial state as element 0)
         if let Some(max) = max_depth
-            && trace.len() > max
+            && depth >= max
         {
             continue;
         }
@@ -244,7 +384,9 @@ pub fn bfs(
             continue;
         }
 
-        for (step, next_state) in state.successors_with_steps() {
+        let successors = state.successors_with_steps_with_policy(event_policy);
+
+        for (step, next_state) in successors {
             // Check wall-clock time limit inside the successor loop as well,
             // because a single state can have thousands of successors when the
             // network contains many pending messages/timers.
@@ -257,8 +399,10 @@ pub fn bfs(
             // Check invariants on successor
             for inv in invariants {
                 if !inv.check(&next_state) {
-                    let mut new_trace = trace.clone();
-                    new_trace.push((step.clone(), next_state.clone()));
+                    let mut steps = reconstruct_steps(&parents, state_hash);
+                    steps.push(step.clone());
+                    let new_trace = replay_trace(&initial_for_replay, &steps)
+                        .expect("BFS replay failed while reconstructing violation trace");
                     return SearchResult::InvariantViolation {
                         violated_invariant: inv.name().to_string(),
                         trace: new_trace,
@@ -269,9 +413,8 @@ pub fn bfs(
             let h = hash_state(&next_state);
             if visited.insert(h) {
                 states_explored += 1;
-                let mut new_trace = trace.clone();
-                new_trace.push((step, next_state.clone()));
-                frontier.push_back((next_state, new_trace));
+                parents.insert(h, (state_hash, step));
+                frontier.push_back((next_state, h, depth + 1));
             }
         }
     }
@@ -303,15 +446,24 @@ pub fn dfs(
     max_depth: Option<usize>,
     max_time: Option<Duration>,
 ) -> SearchResult {
+    dfs_with_policy(initial, invariants, prune, max_depth, max_time, None)
+}
+
+pub fn dfs_with_policy(
+    initial: SearchState,
+    invariants: &[StatePredicate<SearchState>],
+    prune: &[StatePredicate<SearchState>],
+    max_depth: Option<usize>,
+    max_time: Option<Duration>,
+    event_policy: Option<&SearchEventPolicy>,
+) -> SearchResult {
     let deadline = max_time.map(|d| Instant::now() + d);
+    let initial_for_replay = initial.clone();
 
-    // Parent map: state_hash → (parent_hash, StepDescription, SearchState).
-    // Stores every visited state with its lineage info for trace reconstruction.
-    // Memory cost is O(visited_states) — one entry per unique state — instead of
-    // O(stack_size × depth) when full traces were cloned per stack entry.
-    let mut parents: HashMap<u64, (u64, StepDescription, SearchState)> = HashMap::new();
+    // Parent map stores only lineage metadata, not full SearchState payloads.
+    let mut parents: HashMap<u64, (u64, StepDescription)> = HashMap::new();
 
-    // DFS stack: (state, state_hash, depth)
+    // DFS stack keeps only states that still need expansion.
     let mut stack: Vec<(SearchState, u64, usize)> = Vec::new();
 
     // Check initial state against invariants
@@ -326,7 +478,7 @@ pub fn dfs(
 
     let h = hash_state(&initial);
     // Sentinel: initial state is its own parent (depth 0).
-    parents.insert(h, (h, StepDescription::Initial, initial.clone()));
+    parents.insert(h, (h, StepDescription::Initial));
     stack.push((initial, h, 0));
 
     let mut states_explored: usize = 1;
@@ -349,7 +501,9 @@ pub fn dfs(
             continue;
         }
 
-        for (step, next_state) in state.successors_with_steps() {
+        let successors = state.successors_with_steps_with_policy(event_policy);
+
+        for (step, next_state) in successors {
             // Check wall-clock time limit inside the successor loop as well,
             // because a single state can have thousands of successors when the
             // network contains many pending messages/timers.
@@ -364,8 +518,10 @@ pub fn dfs(
                 if !inv.check(&next_state) {
                     // Reconstruct trace from parent pointers, then append the
                     // violating state.
-                    let mut trace = reconstruct_trace(&parents, state_hash);
-                    trace.push((step.clone(), next_state.clone()));
+                    let mut steps = reconstruct_steps(&parents, state_hash);
+                    steps.push(step.clone());
+                    let trace = replay_trace(&initial_for_replay, &steps)
+                        .expect("DFS replay failed while reconstructing violation trace");
                     return SearchResult::InvariantViolation {
                         violated_invariant: inv.name().to_string(),
                         trace,
@@ -376,7 +532,7 @@ pub fn dfs(
             let next_h = hash_state(&next_state);
             if !parents.contains_key(&next_h) {
                 states_explored += 1;
-                parents.insert(next_h, (state_hash, step, next_state.clone()));
+                parents.insert(next_h, (state_hash, step));
                 stack.push((next_state, next_h, depth + 1));
             }
         }
@@ -387,17 +543,17 @@ pub fn dfs(
 
 /// Reconstruct a trace from the initial state to the state identified by
 /// `target_hash` by walking the parent-pointer map backward.
-fn reconstruct_trace(
-    parents: &HashMap<u64, (u64, StepDescription, SearchState)>,
+fn reconstruct_steps(
+    parents: &HashMap<u64, (u64, StepDescription)>,
     target_hash: u64,
-) -> Vec<(StepDescription, SearchState)> {
-    let mut chain = Vec::new();
+) -> Vec<StepDescription> {
+    let mut chain: Vec<StepDescription> = Vec::new();
     let mut current = target_hash;
     loop {
-        let (parent_hash, step, state) = parents
+        let (parent_hash, step) = parents
             .get(&current)
-            .expect("reconstruct_trace: hash not found in parent map");
-        chain.push((step.clone(), state.clone()));
+            .expect("reconstruct_steps: hash not found in parent map");
+        chain.push(step.clone());
         if *parent_hash == current {
             // Reached the initial state (self-referential sentinel).
             break;
@@ -406,6 +562,33 @@ fn reconstruct_trace(
     }
     chain.reverse();
     chain
+}
+
+fn replay_trace(initial: &SearchState, steps: &[StepDescription]) -> Option<Vec<(StepDescription, SearchState)>> {
+    let mut trace: Vec<(StepDescription, SearchState)> = Vec::with_capacity(steps.len());
+    let mut current = initial.clone();
+
+    for (idx, step_desc) in steps.iter().enumerate() {
+        if idx == 0 {
+            if *step_desc != StepDescription::Initial {
+                return None;
+            }
+            trace.push((StepDescription::Initial, current.clone()));
+            continue;
+        }
+
+        let successors = current.successors_with_steps();
+        let found = successors.into_iter().find(|(desc, _)| desc == step_desc);
+        match found {
+            Some((desc, next_state)) => {
+                current = next_state.clone();
+                trace.push((desc, next_state));
+            }
+            None => return None,
+        }
+    }
+
+    Some(trace)
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +617,17 @@ pub fn random_dfs(
     prune: &[StatePredicate<SearchState>],
     max_depth: Option<usize>,
     max_time: Option<Duration>,
+) -> SearchResult {
+    random_dfs_with_policy(initial, invariants, prune, max_depth, max_time, None)
+}
+
+pub fn random_dfs_with_policy(
+    initial: SearchState,
+    invariants: &[StatePredicate<SearchState>],
+    prune: &[StatePredicate<SearchState>],
+    max_depth: Option<usize>,
+    max_time: Option<Duration>,
+    event_policy: Option<&SearchEventPolicy>,
 ) -> SearchResult {
     let deadline = max_time.map(|d| Instant::now() + d);
     let mut rng = thread_rng();
@@ -480,7 +674,7 @@ pub fn random_dfs(
             }
 
             // Generate and shuffle successors.
-            let mut successors = current.successors_with_steps();
+            let mut successors = current.successors_with_steps_with_policy(event_policy);
             successors.shuffle(&mut rng);
 
             let mut advanced = false;
