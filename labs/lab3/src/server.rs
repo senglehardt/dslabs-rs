@@ -164,12 +164,11 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     /// This is sometimes called the GC frontier. With 1-based slot numbering,
     /// default is 1 because no slots have been cleared.
     pub fn first_non_cleared(&self) -> u64 {
-        // Minimum key that has not cleared
-        self.log
-            .iter()
-            .find(|(_, entry)| entry.status != PaxosLogSlotStatus::Cleared)
-            .map(|(&slot, _)| slot)
-            .unwrap_or(1)
+        let mut slot = 1;
+        while self.status(slot) == PaxosLogSlotStatus::Cleared {
+            slot += 1;
+        }
+        slot
     }
 
     /// Last non-empty slot. Default: 0.
@@ -1290,7 +1289,10 @@ impl GenericPaxosServer<KVStore> {
     }
 
     /// Command in a log slot (unwraps AMOCommand to KvCommand). Returns None if unknown.
-    pub fn command(&self, _log_slot_num: u64) -> Option<KvCommand> {
-        None
+    pub fn command(&self, log_slot_num: u64) -> Option<KvCommand> {
+        self.log
+            .get(&log_slot_num)
+            .and_then(|entry| entry.command.as_ref())
+            .map(|amo_cmd| amo_cmd.command.clone())
     }
 }
