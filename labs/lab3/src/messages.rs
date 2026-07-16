@@ -103,11 +103,11 @@ impl Message for P2b {}
 /// Leader → all servers: slot is decided.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(bound(serialize = "C: Serialize", deserialize = "C: DeserializeOwned"))]
-pub struct Decide<C> {
+pub struct Decision<C> {
     pub slot: u64,
     pub command: GenericAMOCommand<C>,
 }
-impl<C: PaxosCommand> Message for Decide<C> {}
+impl<C: PaxosCommand> Message for Decision<C> {}
 
 /// adopted the ballot
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,7 +169,7 @@ pub enum GenericMsg<C, R> {
     Accepted(P2b), // p2b // Accepted
     Adopted(Adopted<C>),
     Preempted(Preempted),
-    Decide(Decide<C>),
+    Decision(Decision<C>),
     Heartbeat(Heartbeat<C>),
     HeartbeatReply(HeartbeatReply),
 }

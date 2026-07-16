@@ -48,7 +48,7 @@ pub use amo::{
 
 // Messages
 pub use messages::{
-    PValue, P2a, P2b, Decide, GenericMsg, Heartbeat, HeartbeatReply, Msg, PaxosReply, PaxosRequest,
+    PValue, P2a, P2b, Decision, GenericMsg, Heartbeat, HeartbeatReply, Msg, PaxosReply, PaxosRequest,
     P1a, P1b, Propose, Adopted, Preempted,
 };
 
