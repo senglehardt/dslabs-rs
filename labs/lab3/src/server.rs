@@ -210,6 +210,10 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             .unwrap_or(0)
     }
 
+    fn heartbeat_check_delay_ms(&self) -> (u64, u64) {
+        (HEARTBEAT_CHECK_MS, 2 * HEARTBEAT_CHECK_MS)
+    }
+
     pub fn broadcast_other_servers(&self, msg: GenericMsg<A::Command, A::Result>, out: &mut Out<Self>) {
         for server in &self.servers {
             if *server != self.address {
@@ -561,7 +565,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
                 // EXPERIMENTAL: Drain any pending client requests immediately so they enter
                 // Phase 2 under the new ballot without waiting for the client to retry.
-                //self.propose(out);
+                self.propose(out);
 
                 // When we become active leader, we need to start sending heartbeats to all other servers to let them know we're alive and active.
                 out.set_timer(
@@ -865,7 +869,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     return; // Followers drop local handling of client requests
                 }
                 
-                
                 // Important: We're coupling replica state with leader state here
                 if self.leader_proposals.values().any(|proposed| proposed.client == request.command.client && proposed.seq_num == request.command.seq_num) {
                     return;
@@ -932,8 +935,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 if !self.active {
                     return;
                 }
+
                 // Check if the heartbeat reply is for our current ballot
-                
                 if let Some(ballot) = &self.ballot_leader {
                     if heartbeat_reply.ballot == *ballot {
                         // Track this leader's executed_through for garbage collection
@@ -1000,19 +1003,20 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Receiver: Server (Follower). Sender: Leader.
                 // Periodic liveness ping from the active leader.
                 // Reply with HeartbeatReply; detect failure via HeartbeatCheckTimer.
-                // Accept heartbeats that are at least as new as the best ballot we've seen.
-                // This also allows a stale active node to demote to a newer leader.
-                let best_known_ballot = self
+                
+                // This causes test 11 to fail; keep off for now
+                /*if self.active {
+                    return;
+                }*/
+
+                info!("[{}] Server: Heartbeat from {}", self.address, from);
+                let accept_heartbeat = self
                     .active_leader_ballot
                     .as_ref()
-                    .or(self.ballot_leader.as_ref());
-                let accept_heartbeat = best_known_ballot
-                    .map(|b| heartbeat.ballot >= *b)
+                    .map(|active_leader_ballot| heartbeat.ballot >= *active_leader_ballot)
                     .unwrap_or(true);
                 
                 if accept_heartbeat {
-                    info!("[{}] Server: Heartbeat from {}", self.address, from);
-  
                     // A valid leader heartbeat means this server is a follower for that ballot.
                     self.active = false;
                     self.leader_heartbeat_received = true;
@@ -1047,6 +1051,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     }
 
                     self.executed_through.insert(from.clone(), leader_executed_through);
+                    
                     for server in self.servers.iter().cloned() {
                         let entry = self.executed_through.entry(server).or_insert(0);
                         if *entry < leader_executed_through {
