@@ -450,12 +450,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         // Response to our Prepare (p1a). Carries already-accepted pvalues
         // so we can compute pmax before starting Phase 2.
         info!("[{}] Leader: Promise (p1b) from {}", self.address, from);
-        
-
-        // TODO: SHOULD WE BE COMPARING TO THE BALLOT OF THE LEADER?
-        // WE PROBABLY SHOULD BE USING THE state.ballot!!!
-
-        
+               
         if let Some(state) = self.scout_state.get_mut(&p1b.scout_sequence_num)
             // Don't continue if quorum already reached (unlikely this is possible because scout state should have been removed after quorum, but just in case)
         {
@@ -464,9 +459,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     return; // Ignore stale p1b from an old ballot
                 }
                 
-                if p1b.ballot == *state_ballot
-                    && state.wait_for.contains(&from)
-                {
+                if p1b.ballot == *state_ballot && state.wait_for.contains(&from) {
                     state.pvalues.append(&mut p1b.accepted);
                     state.wait_for.remove(&from);
                     // Don't continue if quorum already reached (unlikely this is possible because scout state should have been removed after quorum, but just in case)
@@ -548,7 +541,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 }
 
                 self.active = true;
-
                 self.active_leader_ballot = Some(adopted.ballot.clone());
 
                 let slots: Vec<_> = self.leader_proposals.keys().copied().collect();
@@ -556,7 +548,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 let proposals = self.leader_proposals.clone();
                 for sn in slots {
                     self.spawn_commander(
-                        //&ballot,
                         &sn,
                         proposals.get(&sn).unwrap(),
                         out,
@@ -597,7 +588,6 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         }
         */
         self.decisions.insert(decision.slot, decision.command.clone());
-
         self.log.insert(decision.slot, LogEntry {
             status: PaxosLogSlotStatus::Chosen,
             command: Some(decision.command.clone()),
@@ -770,6 +760,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                     seq_num: preempted.ballot_leader.seq_num + 1,
                     address: self.address.clone(),
                 });
+                
                 out.set_timer(
                     TimerMsg::HeartbeatCheckTimer(HeartbeatCheckTimer { ballot: self.ballot_leader.clone().unwrap() }),
                     HEARTBEAT_CHECK_MS,
@@ -852,15 +843,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     return;
                 }
 
-                /*
-                if !self.active { // Is Follower
-                    // Forwarding results in too many messages failing test 10
-                    if let Some(ballot) = &self.active_leader_ballot { // Starts as None in init()
-                        out.send(ballot.address.clone(), GenericMsg::PaxosRequest(request.clone()));
-                    } 
-                    return;
-                }
-                */
                 if !self.active { // Is Follower
                     // Forwarding results in too many messages failing test 10
                     if let Some(ballot) = self.active_leader_ballot.as_ref() {

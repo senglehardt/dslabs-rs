@@ -21,9 +21,10 @@ pub trait PaxosCommand:
     + Serialize
     + DeserializeOwned
     + Ord
+    + Default // constraint used for NoOps
 {
 }
-impl<C: framework::Command + Serialize + DeserializeOwned + Ord> PaxosCommand for C {}
+impl<C: framework::Command + Serialize + DeserializeOwned + Ord + Default> PaxosCommand for C {}
 
 /// Bounds required on a result type for use with Paxos AMO wrappers.
 pub trait PaxosResult: framework::Result + Serialize + DeserializeOwned + Hash {}

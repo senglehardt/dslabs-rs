@@ -47,6 +47,7 @@ impl framework::Application for KVStore {
             // Reconfig is handled by the replica layer; if it reaches the
             // application this is a no-op.
             KvCommand::Reconfig { .. } => KvResult::Ok,
+            KvCommand::NoOp => KvResult::Ok,
         }
     }
 }

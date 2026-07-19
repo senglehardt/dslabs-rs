@@ -47,6 +47,14 @@ pub enum KvCommand {
     Append { key: String, value: String },
     /// Paxos reconfiguration: replace the server group with `new_servers`.
     Reconfig { new_servers: Vec<Address> },
+    NoOp, // Added to handle holes in paxos log
+}
+
+// Implement Default to return the NoOp variant
+impl Default for KvCommand {
+    fn default() -> Self {
+        KvCommand::NoOp
+    }
 }
 
 impl framework::Command for KvCommand {
