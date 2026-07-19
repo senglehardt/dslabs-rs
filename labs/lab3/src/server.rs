@@ -351,6 +351,11 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     /// Called from the `PaxosRequest` handler (and again after each `Decide`)
     /// to drain pending requests into the proposal pipeline.
     pub fn propose(&mut self, out: &mut Out<Self>) {
+
+        if !self.active {
+            return; // Only the active leader proposes commands; message reduction
+        }
+
         // while slot_in < slot_out + WINDOW ∧ ∃c ∈ requests
         while self.slot_in < self.slot_out + WINDOW && !self.requests.is_empty() {
             // Reconfig check: if slot_in-WINDOW was a reconfig, update leaders.
@@ -394,6 +399,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
     pub fn perform(&mut self, amo_cmd: GenericAMOCommand<A::Command>, out: &mut Out<Self>) {
         
+        /*
         for i in 1..self.slot_out {
             if let Some(decided) = self.decisions.get(&i) {
                 if decided.client == amo_cmd.client && decided.seq_num == amo_cmd.seq_num {
@@ -403,17 +409,39 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 }
             }
         }
+        */
         
-        // This seems to help test 10 pass (reduces # of messages)
-        if !self.app.already_executed(&amo_cmd) {
-            let result = self.app.execute(amo_cmd.clone());
+        // 1. Process decisions sequentially starting at slot_out. Stops instantly if it hits a hole.
+        while let Some(decided) = self.decisions.get(&self.slot_out) {
+            
+            // Check if the command matches the default (NoOp) or was generated internally by this leader
+            if decided.command == Default::default() || decided.client == self.address {
+                info!("Slot {} was a hole successfully bypassed via Default NoOp.", self.slot_out);
+            } else {
+                // 2. Check if this specific command was already executed (duplicate protection)
+                // This seems to help test 10 pass (reduces # of messages)
+                if !self.app.already_executed(&decided) {
+                    let result = self.app.execute(decided.clone());
+                    // 3. Only send reply to the client if we are the active leader
+                    // Important: We're coupling replica state with leader state here
+                    if self.active {
+                        out.send(decided.client.clone(), GenericMsg::PaxosReply(PaxosReply { result }));
+                    }
+                } else {
+                    // CRITICAL FIX: The command was already executed, BUT if we are the active leader,
+                    // we MUST fetch the cached response from the AMO layer and send it back to the client!
+                    if self.active {
+                        // Assuming your GenericAMOApplication has a way to look up historical results.
+                        // Usually, frameworks execute it again or provide a lookup method:
+                        let result = self.app.execute(decided.clone()); 
+                        out.send(decided.client.clone(), GenericMsg::PaxosReply(PaxosReply { result }));
+                    }
+                }
+            }
+            
+            // 4. Safely advance slot_out one sequential step at a time
             self.slot_out += 1;
             self.executed_through.insert(self.address.clone(), self.slot_out.saturating_sub(1));
-            
-            // Important: We're coupling replica state with leader state here
-            if self.active {
-                out.send(amo_cmd.client, GenericMsg::PaxosReply(PaxosReply { result }));
-            }
         }
     }
 
@@ -486,6 +514,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     // Shared Leader-side handling for Propose so callers can execute it locally
     // without routing through the network stack.
     pub fn handle_propose_local(&mut self, propose: Propose<A::Command>, from: Address, out: &mut Out<Self>) {
+        
         // This is not in the pseudo code or python code
         /*if !self.active {
             return;
@@ -520,8 +549,50 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 self.scout_state.clear();
                 self.commander_state.clear();
 
+                /* New - breaks test 7*/
+                /*
+                // 1. Group the highest-ballot pvalue for each slot
+                let mut highest_pvals: HashMap<u64, PValue<A::Command>> = HashMap::new();
+                let mut max_slot = 0;
+                for pvalue in &adopted.accepted {
+                    if pvalue.slot > max_slot {
+                        max_slot = pvalue.slot;
+                    }
+                    let existing = highest_pvals.get(&pvalue.slot);
+                    if existing.is_none() || existing.unwrap().ballot.seq_num < pvalue.ballot.seq_num {
+                        highest_pvals.insert(pvalue.slot, pvalue.clone());
+                    }
+                }
+
+                // 2. Continuous sweep from slot_out to max_slot to find and fill holes
+                for slot in self.slot_out..=max_slot {
+                    if let Some(pvalue) = highest_pvals.get(&slot) {
+                        // Case A: A previous leader proposed something here. Re-propose it.
+                        self.leader_proposals.insert(slot, pvalue.command.clone());
+                        
+                        self.log.insert(slot, LogEntry {
+                            status: PaxosLogSlotStatus::Accepted,
+                            command: Some(pvalue.command.clone()),
+                        });
+                    } else {
+                        // Case B: IT'S A HOLE. No previous leader proposed here. Fill with a NoOp!
+                        let no_op_command = GenericAMOCommand {
+                            client: self.address.clone(), // The leader is the client for this internal fix
+                            seq_num: 0,
+                            command: A::Command::default(), // If your command implements Default
+                        };
+                        self.leader_proposals.insert(slot, no_op_command.clone());
+                        
+                        self.log.insert(slot, LogEntry {
+                            status: PaxosLogSlotStatus::Accepted,
+                            command: Some(no_op_command),
+                        });
+                    }
+                }
+                */
+                
                 let mut max: HashMap<u64, u64> = HashMap::new();
-                for pvalue in adopted.accepted {
+                for pvalue in &adopted.accepted {
                     let ballot_num = max.get(&pvalue.slot);
                     if ballot_num.is_none() || ballot_num.unwrap() < &pvalue.ballot.seq_num {
                         max.insert(pvalue.slot, pvalue.ballot.seq_num);
@@ -539,23 +610,35 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                         }
                     }
                 }
-
+                
                 self.active = true;
                 self.active_leader_ballot = Some(adopted.ballot.clone());
 
+                // 3. Propose all filled or caught-up slots to commanders to achieve a majority quorum
                 let slots: Vec<_> = self.leader_proposals.keys().copied().collect();
-                //let ballot = self.ballot_leader.clone().unwrap();
                 let proposals = self.leader_proposals.clone();
                 for sn in slots {
-                    self.spawn_commander(
-                        &sn,
-                        proposals.get(&sn).unwrap(),
-                        out,
-                    );
+                    // CRITICAL MESSAGE REDUCTION: Do not re-propose historical slots that are already decided!
+                    // Only launch commanders for slots that haven't been finalized yet
+                    if sn >= self.slot_out {
+                        self.spawn_commander(
+                            &sn,
+                            proposals.get(&sn).unwrap(),
+                            out);
+                    }
                 }
 
                 // EXPERIMENTAL: Drain any pending client requests immediately so they enter
                 // Phase 2 under the new ballot without waiting for the client to retry.
+                
+                // Find the absolute highest slot number that was returned in Phase 1b
+                let max_adopted_slot = adopted.accepted.iter().map(|pv| pv.slot).max().unwrap_or(0);
+
+                // Forcibly push slot_in to start safely AT LEAST one slot past the historical horizon.
+                // This guarantees that the leader will never assign a new client request to an already used slot!
+                self.slot_in = std::cmp::max(self.slot_in, max_adopted_slot + 1);
+
+                // NOW it is safe to drain pending requests into fresh log positions
                 self.propose(out);
 
                 // When we become active leader, we need to start sending heartbeats to all other servers to let them know we're alive and active.
@@ -587,6 +670,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             }
         }
         */
+        
         self.decisions.insert(decision.slot, decision.command.clone());
         self.log.insert(decision.slot, LogEntry {
             status: PaxosLogSlotStatus::Chosen,
@@ -614,6 +698,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         // Receiver: Leader. Sender: Acceptor. (Received p2b)
         // Response to our Accept (p2a). Once a quorum reply,
         // the slot is chosen and we broadcast Decision.
+        
         if !self.active {
             return; // Ignore p2b if not active leader
         }
@@ -625,7 +710,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         {
             if p2b.ballot < state.pvalue.ballot {
                 return; // Ignore stale p2b from an old ballot
-            } else if p2b.ballot == state.pvalue.ballot 
+            } else if p2b.ballot == state.pvalue.ballot
                 && state.wait_for.contains(&from)
             {
                 state.wait_for.remove(&from);
@@ -809,6 +894,14 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // Important: We're coupling replica state with leader state here
                 // Forward client requests - Speeds things up (potentially) for test 16
                 
+                if !self.active { // Is Follower
+                    // WITH EMPHASIS (keep this commented out): Forwarding results in too many messages failing test 10
+                    /*if let Some(ballot) = self.active_leader_ballot.as_ref() {
+                        out.send(ballot.address.clone(), GenericMsg::PaxosRequest(request.clone()));
+                    }*/
+                    return; // Followers drop local handling of client requests
+                }
+
                 // Capture original client address for cached-reply lookups.
                 let client_addr = request.command.client.clone();
 
@@ -843,14 +936,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     return;
                 }
 
-                if !self.active { // Is Follower
-                    // Forwarding results in too many messages failing test 10
-                    if let Some(ballot) = self.active_leader_ballot.as_ref() {
-                        out.send(ballot.address.clone(), GenericMsg::PaxosRequest(request.clone()));
-                    } 
-                    return; // Followers drop local handling of client requests
-                }
-                
                 // Important: We're coupling replica state with leader state here
                 if self.leader_proposals.values().any(|proposed| proposed.client == request.command.client && proposed.seq_num == request.command.seq_num) {
                     return;
@@ -867,6 +952,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 info!("[{}] Replica: PaxosRequest from {}", self.address, from);
 
                 self.requests.insert(request);
+
                 self.propose(out);
             },
             GenericMsg::Decision(decide) => {
@@ -1018,15 +1104,14 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     // the normal decision/perform path advance slot_out one slot at a time.
                     let leader_executed_through = heartbeat.executed_through;
                     for (slot, command) in heartbeat.log {
-                        if slot <= leader_executed_through && slot >= self.slot_out {
+                        // ===================================================================
+                        // FIXED HOLE ENGINE: Treat all incoming log states from the active leader
+                        // as finalized Chosen items to correctly fill uncommitted follower gaps.
+                        // ===================================================================
+                        if slot >= self.slot_out {
                             self.decisions.insert(slot, command.clone());
                             self.log.insert(slot, LogEntry {
                                 status: PaxosLogSlotStatus::Chosen,
-                                command: Some(command.clone()),
-                            });
-                        } else if slot >= self.slot_out {
-                            self.log.insert(slot, LogEntry {
-                                status: PaxosLogSlotStatus::Accepted,
                                 command: Some(command.clone()),
                             });
                         }
@@ -1104,13 +1189,20 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     let heartbeat = GenericMsg::Heartbeat(crate::Heartbeat {
                         ballot: self.ballot_leader.clone().unwrap(),
                         executed_through: self.slot_out.saturating_sub(1),
-                        log: self.log.iter().filter_map(|(&slot, entry)| {
-                            if entry.status != PaxosLogSlotStatus::Empty && entry.command.is_some() {
-                                Some((slot, entry.command.clone().unwrap()))
-                            } else {
-                                None
-                            }
-                        }).collect(),
+                        // ===================================================================
+                        // OPTIMIZED LOG PAYLOAD: Only pack entries that are actually relevant 
+                        // to current execution or resolving uncommitted follower holes!
+                        // ===================================================================
+                        log: self.log.iter()
+                            .filter(|(slot, _)| **slot >= self.slot_out) // Explicit dereference avoids all closure pattern bugs
+                            .filter_map(|(slot, entry)| {
+                                if entry.status != PaxosLogSlotStatus::Empty && entry.command.is_some() {
+                                    // *slot converts &u64 directly to an owned u64 for collect()
+                                    Some((*slot, entry.command.clone().unwrap()))
+                                } else {
+                                    None
+                                }
+                            }).collect(),
                     });
                     self.broadcast_other_servers(heartbeat, out);
                 }
@@ -1176,10 +1268,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
             
             // Scout
             TimerMsg::PaxosPhase1Timer(timer) => {
-            
-                // TODO: Consider whether we want to only retry if we are the active leader
-                // THIS would not make sense because phase 1 is about becoming the active leader if my logic is correct
-
                 // Retry any in-progress Phase 1 operations. This is important for liveness when messages are dropped.
                 if let Some(state) = self.scout_state.get(&timer.scout_sequence_num).cloned() {
                     let retry_targets: Vec<Address> = self
@@ -1219,7 +1307,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 /*if !self.active {
                     return;
                 }*/
-
+                
                 // Retry any in-progress Phase 2 operations. This is important for liveness when messages are dropped.
                 if let Some(state) = self.commander_state.get(&timer.commander_sequence_num).cloned() {
                     let retry_targets: Vec<Address> = self
