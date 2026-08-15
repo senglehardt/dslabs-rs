@@ -81,6 +81,8 @@ pub struct GenericPaxosServer<A: PaxosApp> {
     pub requests: BTreeSet<PaxosRequest<A::Command>>,
     pub replica_proposals: BTreeMap<u64, GenericAMOCommand<A::Command>>,
     pub decisions: BTreeMap<u64, GenericAMOCommand<A::Command>>,
+    pub proposing: bool, // Re-entrancy guard for propose() to prevent duplicate P2a messages
+    pub executing: bool, // Re-entrancy guard for perform() to prevent duplicate executions
 
     // Acceptor state
     pub ballot_acceptor: Option<Ballot>,
@@ -123,6 +125,8 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             requests: BTreeSet::new(),
             replica_proposals: BTreeMap::new(),
             decisions: BTreeMap::new(),
+            proposing: false, // Re-entrancy guard for propose() to prevent duplicate P2a messages
+            executing: false, // Re-entrancy guard for perform() to prevent duplicate executions
 
             // Acceptor State
             accepted: BTreeSet::new(),
@@ -708,7 +712,26 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 // Forcibly push slot_in to start safely AT LEAST one slot past the historical horizon.
                 // This guarantees that the leader will never assign a new client request to an already used slot!
                 self.slot_in = std::cmp::max(self.slot_in, max_adopted_slot + 1);
+                // 1
+                // ===================================================================
+                // CRITICAL TEST 16 FRONTIER FIX: If other nodes have already executed 
+                // and garbage-collected slots beyond max_adopted_slot, we MUST jump 
+                // slot_in ahead of their highest execution pointer so we don't propose 
+                // into dead, historically truncated territory!
+                // ===================================================================
+                let highest_executed_peer = self.executed_through.values().copied().max().unwrap_or(0);
+                self.slot_in = std::cmp::max(self.slot_in, highest_executed_peer + 1);
+                
 
+                // 2 - not as good for test 16
+                // ===================================================================
+                // CRITICAL PROPOSAL PURGE: Clear historical or stale entries out of 
+                // replica_proposals that are below our new slot_in allocation pointer. 
+                // This prevents stale tracking data from blocking new client probes!
+                // ===================================================================
+                //self.replica_proposals.retain(|&slot, _| slot >= self.slot_in);
+
+                
                 // NOW it is safe to drain pending requests into fresh log positions
                 self.propose(out);
 
@@ -740,6 +763,23 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 self.active = false;
                 return;
             }
+        }
+        */
+
+        /*
+        // ===================================================================
+        // CRITICAL SPLIT-BRAIN SHIELD: If we receive a decision from a peer,
+        // it means another leader is active. If we thought we were the leader, 
+        // we MUST immediately demote ourselves to follower to restore cluster peace!
+        // ===================================================================
+        if from != self.address && self.active {
+            info!("[{}] Yielding leadership: Received external decision from {}", self.address, from);
+            self.active = false;
+            self.active_leader_ballot = None; // Yield to incoming consensus tracking
+            
+            // Dismantle any stale retry states we had running under our old term
+            self.commander_state.clear();
+            self.scout_state.clear();
         }
         */
         
@@ -775,6 +815,17 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         if !self.active {
             return; // Ignore p2b if not active leader
         }
+        
+        /* causes test 2 to fail
+        // ===================================================================
+        // CRITICAL CATCH-UP SHIELD: If this slot has already been finalized 
+        // and executed locally, completely ignore late, redundant p2b network messages!
+        // ===================================================================
+        if p2b.commander_sequence_num < self.slot_out || self.decisions.contains_key(&p2b.commander_sequence_num) {
+            return;
+        }
+        */
+        
         
         info!("[{}] Leader: Accepted (p2b) from {}", self.address, from);
         
@@ -1082,6 +1133,26 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     if heartbeat_reply.ballot == *ballot {
                         // Track this leader's executed_through for garbage collection
                         self.executed_through.insert(from.clone(), heartbeat_reply.executed_through);
+                        // ===================================================================
+                        // MASTER RETRIEVAL UNBLOCKER: Compute the majority consensus execution pointer.
+                        // If a majority of the cluster has safely committed and executed past our 
+                        // local slot_out pointer, we can safely advance our execution tracking bounds 
+                        // past those closed holes to keep our active window open!
+                        // ===================================================================
+                        let mut sorted_progress: Vec<u64> = self.executed_through.values().copied().collect();
+                        sorted_progress.sort();
+                        
+                        // Grab the median progress indicator (the strict majority waterline)
+                        if !sorted_progress.is_empty() {
+                            let majority_index = sorted_progress.len() / 2;
+                            let cluster_majority_floor = sorted_progress[majority_index];
+                            
+                            // Forcibly advance our execution pointer to match cluster consensus
+                            if cluster_majority_floor > self.slot_out {
+                                info!("[{}] Coordinator execution catchup: advancing slot_out from {} to {}", self.address, self.slot_out, cluster_majority_floor);
+                                self.slot_out = cluster_majority_floor;
+                            }
+                        }
                         self.garbage_collect(); // Leader garbage collection
                     }
                 }

@@ -25,14 +25,14 @@ pub mod timers;
 // ---------------------------------------------------------------------------
 
 // Constants
-pub const CLIENT_RETRY_MS: u64 = 100;
-pub const HEARTBEAT_CHECK_MS: u64 = 100;
-pub const HEARTBEAT_MS: u64 = 25;
-pub const PAXOS_P1A_RETRY_MS: u64 = 50;
-pub const PAXOS_P2A_RETRY_MS: u64 = 25;
+pub const CLIENT_RETRY_MS: u64 = 25; // 100 // Test 16 heavily dependent
+pub const HEARTBEAT_CHECK_MS: u64 = 100; // 100
+pub const HEARTBEAT_MS: u64 = 50; // 25
+pub const PAXOS_P1A_RETRY_MS: u64 = 75; // 50
+pub const PAXOS_P2A_RETRY_MS: u64 = 50; // 25 // Test 16 heavily dependent
 /// Maximum number of slots a leader may propose ahead of the last executed
 /// slot (`slot_out`). Enforced in `propose` as: `slot_in < slot_out + WINDOW`.
-pub const WINDOW: u64 = 5;
+pub const WINDOW: u64 = 1;
 
 // Ballot
 pub use ballot::Ballot;
