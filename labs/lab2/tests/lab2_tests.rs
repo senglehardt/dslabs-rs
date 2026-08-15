@@ -1574,6 +1574,7 @@ fn test21_single_client_bfs() {
         invariants: vec![results_ok()],
         max_depth: Some(30),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![clients_done()],
         max_time: Some(Duration::from_secs(30)),
     });
@@ -1607,6 +1608,7 @@ fn test22_two_servers_single_client_bfs() {
         invariants: vec![results_ok()],
         max_depth: Some(20),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![clients_done()],
         max_time: Some(Duration::from_secs(30)),
     });
@@ -1682,6 +1684,7 @@ fn test23_multi_client_writes_visible_bfs() {
         invariants: vec![results_ok()],
         max_depth: Some(25),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![clients_done()],
         max_time: Some(Duration::from_secs(30)),
     });
@@ -2263,6 +2266,7 @@ fn test19_multiple_failures_search() {
         invariants: vec![results_ok()],
         max_depth: Some(20),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![clients_done()],
         max_time: Some(Duration::from_secs(30)),
     });
@@ -2353,6 +2357,7 @@ fn test20_random_search() {
         // set, no OOM risk at depth 1000.
         max_depth: Some(1000),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![clients_done()],
         max_time: Some(Duration::from_secs(45)),
     });

@@ -239,8 +239,14 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
 
     pub fn spawn_scout(&mut self, out: &mut Out<Self>) {
         self.scout_sequence_num += 1;
+
+        // ===================================================================
+        // CRITICAL PHASE 1 SEQUENCE FIX: Capture the sequence ID immediately.
+        // This immunizes the timer registry from any recursive stack increments!
+        // ===================================================================
+        let current_id = self.scout_sequence_num;
         
-        self.scout_state.insert(self.scout_sequence_num, ScoutState {
+        self.scout_state.insert(current_id, ScoutState {
             leader: self.address.clone(),
             wait_for: self.servers.iter().cloned().collect(),
             ballot: self.ballot_leader.clone(),
@@ -249,7 +255,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         let targets = self.servers.clone();
         for server in targets {
             let message = P1a {
-                scout_sequence_num: self.scout_sequence_num,
+                scout_sequence_num: current_id,
                 ballot: self.ballot_leader.clone().unwrap()
             };
             self.dispatch_local_or_send(
@@ -260,10 +266,10 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
                 out,
             );
         }
-        if let Some(state) = self.scout_state.get(&self.scout_sequence_num) {
+        if let Some(state) = self.scout_state.get(&current_id) {
             out.set_timer(
                 TimerMsg::PaxosPhase1Timer(crate::PaxosPhase1Timer {
-                    scout_sequence_num: self.scout_sequence_num,
+                    scout_sequence_num: current_id,
                     scout_state: state.clone(),
                 }),
                 PAXOS_P1A_RETRY_MS,
@@ -287,8 +293,15 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
     // Convert ballot/slot/command to PValue
     pub fn spawn_commander(&mut self, slot_num: &u64, command: &GenericAMOCommand<A::Command>, out: &mut Out<Self>) {
         self.commander_sequence_num += 1;
+
+        // ===================================================================
+        // CRITICAL OFF-BY-ONE TIMER FIX: Capture the sequence ID immediately.
+        // This immunizes the timer registry from any recursive stack increments!
+        // ===================================================================
+        let current_id = self.commander_sequence_num;
+        
         self.commander_state.insert(
-            self.commander_sequence_num,
+            current_id,
             CommanderState {
                 leader: self.address.clone(),
                 wait_for: self.servers.iter().cloned().collect(),
@@ -300,7 +313,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             }
         );
         let p2a = P2a {
-            commander_sequence_num: self.commander_sequence_num,
+            commander_sequence_num: current_id,
             pvalue: PValue {
                 ballot: self.ballot_leader.clone().unwrap(),
                 slot: *slot_num,
@@ -318,11 +331,11 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             );
         }
         
-        if let Some(state) = self.commander_state.get(&self.commander_sequence_num) {
+        if let Some(state) = self.commander_state.get(&current_id) {
             out.set_timer(
                 TimerMsg::PaxosPhase2Timer(
                     crate::PaxosPhase2Timer {
-                        commander_sequence_num: self.commander_sequence_num,
+                        commander_sequence_num: current_id,
                         commander_state: state.clone(),
                     } ), 
                     PAXOS_P2A_RETRY_MS,
@@ -356,8 +369,37 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             return; // Only the active leader proposes commands; message reduction
         }
 
+        /*
+        // ===================================================================
+        // RE-ENTRANCY GUARD: Abort immediately if propose is already executing 
+        // further down the current thread stack frame. This completely stops 
+        // nested recursive loops from machine-gunning duplicate P2a packets!
+        // ===================================================================
+        if self.proposing {
+            return;
+        }
+        self.proposing = true; // Lock the execution gate
+        */
+
         // while slot_in < slot_out + WINDOW ∧ ∃c ∈ requests
         while self.slot_in < self.slot_out + WINDOW && !self.requests.is_empty() {
+        
+        // This ensures the loop can always run to evaluate reconfiguration changes or existing log structures.
+        /*
+        while !self.requests.is_empty() {
+            
+            // ===================================================================
+            // THE LIFELINE WINDOW FIX: Evaluate window boundaries against the 
+            // cluster's active execution consensus, not our lagging database pointer!
+            // ===================================================================
+            let cluster_progress = self.executed_through.values().copied().max().unwrap_or(0);
+            let active_horizon = std::cmp::max(self.slot_out, cluster_progress);
+
+            if self.slot_in >= active_horizon + WINDOW {
+                info!("Window full! Postponing new client allocations. slot_in: {}, active_horizon: {}", self.slot_in, active_horizon);
+                break; 
+            }
+            */
             // Reconfig check: if slot_in-WINDOW was a reconfig, update leaders.
             // `saturating_sub` is safe: slot 0 is never in `decisions`.
             if let Some(decided) = self.decisions.get(&self.slot_in.saturating_sub(WINDOW)) {
@@ -395,6 +437,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             // slot_in always increments, whether or not we proposed.
             self.slot_in += 1;
         }
+        //self.proposing = false; // Unlock the gate safely upon clean exit
     }
 
     pub fn perform(&mut self, amo_cmd: GenericAMOCommand<A::Command>, out: &mut Out<Self>) {
@@ -444,6 +487,34 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             self.executed_through.insert(self.address.clone(), self.slot_out.saturating_sub(1));
         }
     }
+
+    /*
+    pub fn perform(&mut self, decided: GenericAMOCommand<A::Command>, out: &mut Out<Self>) {
+        // Check if the command matches the default (NoOp) or was generated internally by this leader
+        if decided.command == Default::default() || decided.client == self.address {
+            info!("Slot {} was a hole successfully bypassed via Default NoOp.", self.slot_out);
+        } else {
+            // 2. Check if this specific command was already executed (duplicate protection)
+            if !self.app.already_executed(&decided) {
+                let result = self.app.execute(decided.clone());
+                // 3. Only send reply to the client if we are the active leader
+                if self.active {
+                    out.send(decided.client.clone(), GenericMsg::PaxosReply(PaxosReply { result }));
+                }
+            } else {
+                // Fetch the cached response from the AMO layer and send it back to the client
+                if self.active {
+                    let result = self.app.execute(decided.clone()); 
+                    out.send(decided.client.clone(), GenericMsg::PaxosReply(PaxosReply { result }));
+                }
+            }
+        }
+        
+        // 4. Safely advance slot_out one sequential step at a time after single processing completes
+        self.slot_out += 1;
+        self.executed_through.insert(self.address.clone(), self.slot_out.saturating_sub(1));
+    }
+    */
 
     pub fn handle_p1a_prepare(&mut self, p1a: P1a, from: Address, out: &mut Out<Self>) {
         // Receiver: Acceptor. Sender: Leader. (Received p1a)
@@ -657,6 +728,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
         // Receiver: Replica. Sender: Leader.
         // A slot is chosen; execute the command and reply to the client.
         info!("[{}] Replica: Decision from {}", self.address, from);
+        
         /*
         // Reconfig commands bypass the AMO application layer — the replica Decision handler (when you implement it)
         // should call cmd.command.reconfig_servers() and update self.leaders instead of calling self.app.execute().
@@ -681,6 +753,7 @@ impl<A: PaxosApp> GenericPaxosServer<A> {
             if let Some(proposed_cmd) = self.replica_proposals.remove(&self.slot_out) {
                 if proposed_cmd != decided_cmd {
                     // Displaced by a different leader's decision — re-queue for later proposal.
+                    info!("[{}] Proposal displaced at slot {}. Re-queueing client request.", self.address, self.slot_out);
                     self.requests.insert(PaxosRequest {
                         command: proposed_cmd,
                     });
@@ -893,7 +966,8 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 // THINK deeply about whether we should couple a leader and replica as the same active server
                 // Important: We're coupling replica state with leader state here
                 // Forward client requests - Speeds things up (potentially) for test 16
-                
+                info!("[{}] Replica: PaxosRequest from {}", self.address, from);
+
                 if !self.active { // Is Follower
                     // WITH EMPHASIS (keep this commented out): Forwarding results in too many messages failing test 10
                     /*if let Some(ballot) = self.active_leader_ballot.as_ref() {
@@ -901,6 +975,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     }*/
                     return; // Followers drop local handling of client requests
                 }
+
 
                 // Capture original client address for cached-reply lookups.
                 let client_addr = request.command.client.clone();
@@ -949,8 +1024,6 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                     return;
                 }
                 
-                info!("[{}] Replica: PaxosRequest from {}", self.address, from);
-
                 self.requests.insert(request);
 
                 self.propose(out);
@@ -1078,6 +1151,7 @@ impl<A: PaxosApp> Node for GenericPaxosServer<A> {
                 }*/
 
                 info!("[{}] Server: Heartbeat from {}", self.address, from);
+                
                 let accept_heartbeat = self
                     .active_leader_ballot
                     .as_ref()

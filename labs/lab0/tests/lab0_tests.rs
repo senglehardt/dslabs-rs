@@ -383,6 +383,7 @@ fn test04_ping_search() {
         max_depth: Some(60),
         strategy: SearchStrategy::Bfs,
         prune: vec![],
+        event_policy: None,
         max_time: None,
     });
     assert_no_violation!(result);
@@ -410,6 +411,7 @@ fn test04_ping_search() {
         max_depth: Some(60),
         strategy: SearchStrategy::Bfs,
         prune: vec![],
+        event_policy: None,
         max_time: None,
     });
     assert_no_violation!(result2);
@@ -444,6 +446,7 @@ fn test04_ping_search() {
         max_depth: Some(10),
         strategy: SearchStrategy::Bfs,
         prune: vec![],
+        event_policy: None,
         max_time: None,
     });
     assert_no_violation!(result3);

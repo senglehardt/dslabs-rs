@@ -917,6 +917,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -943,6 +944,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![no_timer_armed_after_done],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -973,6 +975,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![timer_set],
         max_depth: Some(10),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1007,6 +1010,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1043,6 +1047,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![no_decisions()],
         max_depth: Some(0),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1079,6 +1084,7 @@ fn test10_single_client_put_append_get_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![clients_done_prune()],
         max_time: None,
     });
@@ -1112,6 +1118,7 @@ fn test11_single_client_append_append_get_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1143,6 +1150,7 @@ fn test11_single_client_append_append_get_search() {
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1174,6 +1182,7 @@ fn test11_single_client_append_append_get_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![clients_done_prune()],
         max_time: None,
     });
@@ -1199,6 +1208,7 @@ fn test12_two_clients_different_keys_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1222,6 +1232,7 @@ fn test12_two_clients_different_keys_search() {
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1245,6 +1256,7 @@ fn test12_two_clients_different_keys_search() {
         invariants: vec![results_ok()],
         max_depth: Some(50),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![clients_done_prune()],
         max_time: None,
     });
@@ -1277,6 +1289,7 @@ fn test13_two_clients_same_key_appends_search() {
         invariants: vec![results_ok()],
         max_depth: Some(60),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1307,6 +1320,7 @@ fn test13_two_clients_same_key_appends_search() {
         invariants: vec![results_ok(), clients_not_yet_done()],
         max_depth: Some(60),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1338,6 +1352,7 @@ fn test13_two_clients_same_key_appends_search() {
         invariants: vec![results_ok(), appends_linearizable("foo")],
         max_depth: Some(60),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![clients_done_prune()],
         max_time: None,
     });
@@ -1374,6 +1389,7 @@ fn test14_multi_command_bfs() {
         invariants: vec![results_ok()],
         max_depth: Some(40),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1410,6 +1426,7 @@ fn test15_multi_command_dfs() {
         invariants: vec![results_ok()],
         max_depth: Some(100),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1448,6 +1465,7 @@ fn test16_two_client_dfs() {
         invariants: vec![results_ok()],
         max_depth: Some(100),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1667,6 +1685,7 @@ fn test18_random_search_infinite_workloads() {
         invariants: vec![results_ok()],
         max_depth: Some(40),
         strategy: SearchStrategy::Bfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1679,6 +1698,7 @@ fn test18_random_search_infinite_workloads() {
         invariants: vec![results_ok()],
         max_depth: Some(200),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });
@@ -1718,6 +1738,7 @@ fn test18_random_search_infinite_workloads() {
         invariants: vec![results_ok()],
         max_depth: Some(200),
         strategy: SearchStrategy::RandomDfs,
+        event_policy: None,
         prune: vec![],
         max_time: None,
     });

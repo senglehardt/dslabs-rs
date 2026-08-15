@@ -59,6 +59,7 @@ impl KVStore {
                     .or_insert(value);
                 KvResult::Ok
             }
+            KvCommand::NoOp => KvResult::Ok,
             KvCommand::Reconfig { .. } => KvResult::Ok,
         }
     }

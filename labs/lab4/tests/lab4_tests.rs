@@ -1325,7 +1325,9 @@ impl SearchConfigController {
                 out.send(server.clone(), request.clone());
             }
             out.set_timer(
-                lab3::TimerMsg::ClientTimer(lab3::ClientTimer),
+                lab3::TimerMsg::ClientTimer(lab3::ClientTimer {
+                    seq_num: self.seq_num,
+                }),
                 lab3::CLIENT_RETRY_MS,
                 lab3::CLIENT_RETRY_MS,
             );
@@ -1344,7 +1346,7 @@ impl SearchConfigController {
 
 impl Node for SearchConfigController {
     type Msg = SmMsg;
-    type Timer = lab3::TimerMsg;
+    type Timer = lab3::TimerMsg<ShardMasterCommand>;
 
     fn init(&mut self, out: &mut Out<Self>) {
         self.send_next_command(out);
@@ -1383,7 +1385,7 @@ impl Node for SearchConfigController {
         }
     }
 
-    fn on_timer(&mut self, _timer: lab3::TimerMsg, out: &mut Out<Self>) {
+    fn on_timer(&mut self, _timer: lab3::TimerMsg<ShardMasterCommand>, out: &mut Out<Self>) {
         if !self.done {
             self.broadcast_current_request(out);
         }
@@ -1639,6 +1641,7 @@ fn random_search(num_servers_per_group: usize) {
         strategy: SearchStrategy::RandomDfs,
         prune: vec![ss_clients_done()],
         max_time: Some(Duration::from_secs(20)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 }
@@ -1720,6 +1723,7 @@ fn test_ss_10_single_client_single_group_search() {
         strategy: SearchStrategy::Bfs,
         prune: vec![ss_clients_done()],
         max_time: Some(Duration::from_secs(30)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 
@@ -1730,6 +1734,7 @@ fn test_ss_10_single_client_single_group_search() {
         strategy: SearchStrategy::Bfs,
         prune: vec![ss_clients_done()],
         max_time: Some(Duration::from_secs(15)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 
@@ -1842,6 +1847,7 @@ fn test_ss_11_single_client_multi_group_search() {
         strategy: SearchStrategy::Bfs,
         prune: vec![ss_clients_done()],
         max_time: Some(Duration::from_secs(30)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 
@@ -1852,6 +1858,7 @@ fn test_ss_11_single_client_multi_group_search() {
         strategy: SearchStrategy::Bfs,
         prune: vec![ss_clients_done()],
         max_time: Some(Duration::from_secs(30)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 
@@ -1998,6 +2005,7 @@ fn test_ss_12_multi_client_multi_group_search() {
         strategy: SearchStrategy::Bfs,
         prune: vec![ss_clients_done()],
         max_time: Some(Duration::from_secs(30)),
+        event_policy: None,
     });
     assert_no_violation!(result);
 

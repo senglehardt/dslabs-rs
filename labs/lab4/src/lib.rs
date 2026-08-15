@@ -27,33 +27,33 @@ pub struct ShardConfig {
 }
 
 /// Join command: add a replica group to the system.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Join {
     pub group_id: u32,
     pub servers: BTreeSet<Address>,
 }
 
 /// Leave command: remove a replica group from the system.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Leave {
     pub group_id: u32,
 }
 
 /// Move command: move a specific shard to a specific group.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Move {
     pub group_id: u32,
     pub shard_num: u32,
 }
 
 /// Query command: get a configuration by number (-1 = latest).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Query {
     pub config_num: i64,
 }
 
 /// Unified command enum for ShardMaster.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ShardMasterCommand {
     Join(Join),
     Leave(Leave),
@@ -62,6 +62,12 @@ pub enum ShardMasterCommand {
 }
 
 impl framework::Command for ShardMasterCommand {}
+
+impl Default for ShardMasterCommand {
+    fn default() -> Self {
+        ShardMasterCommand::Query(Query { config_num: -1 })
+    }
+}
 
 /// Results from ShardMaster operations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
